@@ -26,6 +26,7 @@ mod options;
 pub mod pkce;
 mod prompt;
 pub mod provider;
+mod redact;
 mod response_mode;
 mod security;
 mod standard_claims;

@@ -6,10 +6,14 @@ Proof Key for Code Exchange by OAuth Public Clients (PKCE) is a method for publi
 See [RFC 7636](https://tools.ietf.org/html/rfc7636) for more details.
 */
 
+use std::fmt;
+
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 
+use crate::redact::Redacted;
+
 /// PKCE - Proof Key for Code Exchange by OAuth Public Clients
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Pkce {
     /// S256 code challenge method.
     ///
@@ -48,11 +52,27 @@ impl Pkce {
     }
 }
 
+/// The code verifier is a secret ([RFC 7636
+/// 5](https://www.rfc-editor.org/rfc/rfc7636.html#section-5)), so it is redacted
+/// rather than printed. The code challenge is sent in the authorization url and
+/// is safe to print.
+impl fmt::Debug for Pkce {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Pkce::S256(pkce) => f.debug_tuple("S256").field(pkce).finish(),
+            Pkce::Plain(code_verifier) => f
+                .debug_tuple("Plain")
+                .field(&Redacted(code_verifier))
+                .finish(),
+        }
+    }
+}
+
 /// S256 code challenge method.
 ///
 /// The S256 method uses a SHA-256 hash of the code verifier to generate the
 /// code challenge.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PkceSha256 {
     /// A cryptographically random string that is used to correlate the
     /// authorization request to the token request.
@@ -60,6 +80,16 @@ pub struct PkceSha256 {
     /// A challenge derived from the code verifier that is sent in the
     /// authorization request, to be verified against later.
     pub code_challenge: String,
+}
+
+/// Same as [Pkce]: the code verifier is redacted, the challenge is printed.
+impl fmt::Debug for PkceSha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PkceSha256")
+            .field("code_verifier", &Redacted(&self.code_verifier))
+            .field("code_challenge", &self.code_challenge)
+            .finish()
+    }
 }
 
 impl PkceSha256 {
