@@ -1,4 +1,4 @@
-use std::{borrow::Cow, marker::PhantomData};
+use std::{borrow::Cow, fmt, marker::PhantomData};
 
 use biscuit::{
     CompactJson, Empty,
@@ -21,6 +21,7 @@ use crate::{
         Userinfo as ErrorUserinfo,
     },
     pkce::{Pkce, generate_s256_pkce},
+    redact::Redacted,
     security::EndpointSecurity,
     standard_claims_subject::StandardClaimsSubject,
     validation::{
@@ -35,7 +36,11 @@ use crate::{
 /// protected by TLS. See [Client::allow_insecure_endpoints] for the explicit
 /// opt-out for development providers, and [Client::discover_insecure] when the
 /// provider is discovered, since discovery is a request of its own.
-#[derive(Debug, Clone)]
+///
+/// Neither the client secret nor the PKCE code verifier is printed by the
+/// [Debug](std::fmt::Debug) implementation, so a client can be formatted into a
+/// log without leaking a credential.
+#[derive(Clone)]
 pub struct Client<P = Discovered, C: CompactJson + Claims = StandardClaims> {
     /// OAuth provider.
     pub provider: P,
@@ -63,6 +68,28 @@ pub struct Client<P = Discovered, C: CompactJson + Claims = StandardClaims> {
     pub(crate) endpoint_security: EndpointSecurity,
 
     marker: PhantomData<C>,
+}
+
+/// The client secret is redacted: see issue
+/// [#104](https://github.com/kilork/openid/issues/104). The PKCE code verifier
+/// is redacted by [Pkce] itself.
+impl<P: fmt::Debug, C: CompactJson + Claims> fmt::Debug for Client<P, C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("provider", &self.provider)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_deref().map(Redacted),
+            )
+            .field("redirect_uri", &self.redirect_uri)
+            .field("http_client", &self.http_client)
+            .field("jwks", &self.jwks)
+            .field("pkce", &self.pkce)
+            .field("endpoint_security", &self.endpoint_security)
+            .field("marker", &self.marker)
+            .finish()
+    }
 }
 
 // Common pattern in the Client::decode function when dealing with mismatched
@@ -1152,6 +1179,81 @@ mod tests {
         assert_eq!(client.endpoint_security, EndpointSecurity::AllowInsecure);
     }
 
+    #[test]
+    fn debug_does_not_print_the_client_secret() {
+        let client: Client<Test, StandardClaims> = Client::new(
+            Test::new(),
+            String::from("client_id"),
+            String::from("s3cr3t"),
+            None::<String>,
+            reqwest::Client::new(),
+            None,
+        );
+
+        let rendered = format!("{client:?}");
+        assert!(
+            !rendered.contains("s3cr3t"),
+            "the client secret leaked into the debug output: {rendered}"
+        );
+        // The field stays recognisable, so logs still tell whether a secret is
+        // configured at all.
+        assert!(rendered.contains("client_secret: Some(****)"), "{rendered}");
+        assert!(rendered.contains("client_id: \"client_id\""), "{rendered}");
+    }
+
+    #[test]
+    fn debug_shows_a_missing_client_secret_as_none() {
+        let client: Client<Test, StandardClaims> = Client::new(
+            Test::new(),
+            String::from("client_id"),
+            None::<String>,
+            None::<String>,
+            reqwest::Client::new(),
+            None,
+        );
+
+        let rendered = format!("{client:?}");
+        assert!(rendered.contains("client_secret: None"), "{rendered}");
+    }
+
+    #[test]
+    fn debug_does_not_print_the_pkce_code_verifier() {
+        let mut client: Client<Test, StandardClaims> = Client::new(
+            Test::new(),
+            String::from("client_id"),
+            None::<String>,
+            None::<String>,
+            reqwest::Client::new(),
+            None,
+        );
+        client.pkce = Some(Pkce::S256(PkceSha256 {
+            code_verifier: String::from("the_verifier"),
+            code_challenge: String::from("the_challenge"),
+        }));
+
+        let rendered = format!("{client:?}");
+        assert!(
+            !rendered.contains("the_verifier"),
+            "the pkce code verifier leaked into the debug output: {rendered}"
+        );
+        // The challenge is sent in the authorization url, so printing it is
+        // harmless and keeps the output useful.
+        assert!(rendered.contains("the_challenge"), "{rendered}");
+        assert!(rendered.contains("code_verifier: ****"), "{rendered}");
+    }
+
+    #[test]
+    fn debug_of_a_plain_pkce_does_not_print_the_verifier() {
+        let pkce = Pkce::Plain(String::from("the_plain_verifier"));
+        let rendered = format!("{pkce:?}");
+        assert!(
+            !rendered.contains("the_plain_verifier"),
+            "the plain pkce verifier leaked: {rendered}"
+        );
+        assert!(rendered.contains("Plain(****)"), "{rendered}");
+    }
+
+    #[derive(Debug)]
     struct Test {
         auth_uri: Url,
         token_uri: Url,
