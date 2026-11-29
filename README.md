@@ -8,6 +8,8 @@ Dual-licensed under `MIT` or the [UNLICENSE](http://unlicense.org/).
 
 Implements [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html) and [OpenID Connect Discovery 1.0](https://openid.net/specs/openid-connect-discovery-1_0.html).
 
+Implements the [RFC 8414](https://www.rfc-editor.org/rfc/rfc8414.html) authorization server metadata transformation as well. For an issuer with a path component both locations differ, so the RFC 8414 one is tried first and the OpenID Connect Discovery one is used as a fallback when the first does not exist, as [RFC 8414 section 5](https://www.rfc-editor.org/rfc/rfc8414.html#section-5) requests. Issuers without a path component are discovered with a single request, since both transformations produce the same url for them.
+
 Implements [UMA2](https://docs.kantarainitiative.org/uma/wg/oauth-uma-federated-authz-2.0-09.html) - User Managed Access, an extension to OIDC/OAuth2. Use feature flag `uma2` to enable this feature.
 
 Implements [OAuth 2.0 Token Introspection](https://datatracker.ietf.org/doc/html/rfc7662).

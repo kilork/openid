@@ -1,5 +1,5 @@
 use biscuit::{Empty, jwk::JWKSet};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use url::Url;
 
 use crate::{
@@ -54,24 +54,105 @@ impl Discovered {
     }
 }
 
+/// Well-known path segments of the provider configuration document.
+const WELL_KNOWN: [&str; 2] = [".well-known", "openid-configuration"];
+
 /// Discovers provider configuration, validating the issuer of the discovered
 /// configuration against the requested issuer.
+///
+/// For an issuer with a path component the metadata location of [RFC 8414
+/// 3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3) is tried first and
+/// the location of [OpenID Connect Discovery
+/// 4.1](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationRequest)
+/// is used only when the first one does not exist, as [RFC 8414
+/// 5](https://www.rfc-editor.org/rfc/rfc8414.html#section-5) requests. This
+/// costs one extra request for providers that publish their document only in
+/// the OpenID Connect location, e.g. Keycloak; issuers without a path component
+/// are not affected, since both transformations produce the same url for them.
 ///
 /// The issuer and the urls it returns are checked with `security`: a
 /// development provider reached over plain http has to opt in with
 /// [EndpointSecurity::AllowInsecure].
+///
+/// # Errors
+///
+/// - [Error::Insecure] if the issuer is not https and https is required
+/// - [Error::CannotBeABase] if the issuer url cannot be used as a base url
+/// - [Error::Http] if a request fails, or if neither metadata location exists
+/// - [Error::ClientError] if a response is too big or is not valid JSON
+/// - [Error::Validation] if the discovered issuer mismatches the requested
+///   issuer
 pub async fn discover(
     client: &Client,
     issuer: Url,
     security: EndpointSecurity,
 ) -> Result<Config, Error> {
     security.check(&issuer).map_err(Error::Insecure)?;
-    let well_known = well_known_url(&issuer, &[".well-known", "openid-configuration"])?;
 
-    let resp = client.get(well_known).send().await?.error_for_status()?;
+    if has_path_component(&issuer) {
+        let rfc8414 = rfc8414_url(&issuer, &WELL_KNOWN)?;
+        match config_at(client, rfc8414, &issuer).await {
+            Ok(config) => return Ok(config),
+            // Only a missing document makes the OpenID Connect location worth
+            // trying; a mismatch or a broken response must not.
+            Err(Error::Http(err)) if err.status() == Some(StatusCode::NOT_FOUND) => {}
+            Err(err) => return Err(err),
+        }
+    }
+
+    let well_known = well_known_url(&issuer, &WELL_KNOWN)?;
+    config_at(client, well_known, &issuer).await
+}
+
+/// Fetches the provider configuration document from `url` and validates it
+/// against the requested issuer.
+async fn config_at(client: &Client, url: Url, issuer: &Url) -> Result<Config, Error> {
+    let resp = client.get(url).send().await?.error_for_status()?;
     let config: Config = crate::http::json(resp).await.map_err(Error::from)?;
-    validate_discovered_issuer(&issuer, &config.issuer)?;
+    validate_discovered_issuer(issuer, &config.issuer)?;
     Ok(config)
+}
+
+/// Whether the issuer has a path component, so that the two metadata
+/// transformations produce different urls for it.
+fn has_path_component(issuer: &Url) -> bool {
+    !issuer.path().trim_matches('/').is_empty()
+}
+
+/// Builds the metadata url by inserting the well-known path between the host
+/// and the path of the issuer, as specified by [RFC 8414
+/// 3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3).
+///
+/// Any terminating `/` of the path is removed first, as required by [RFC 8414
+/// 3.1](https://www.rfc-editor.org/rfc/rfc8414.html#section-3.1). For an issuer
+/// without a path component this is the same url [well_known_url] builds.
+///
+/// # Errors
+///
+/// - [Error::CannotBeABase] if the url cannot be used as a base url
+fn rfc8414_url(issuer: &Url, suffix: &[&str]) -> Result<Url, Error> {
+    if issuer.cannot_be_a_base() {
+        return Err(Error::CannotBeABase);
+    }
+
+    let path = issuer
+        .path()
+        .trim_start_matches('/')
+        .trim_end_matches('/')
+        .to_owned();
+
+    let mut well_known = String::from("/");
+    well_known.push_str(&suffix.join("/"));
+    if !path.is_empty() {
+        well_known.push('/');
+        well_known.push_str(&path);
+    }
+
+    // [Url::set_path] keeps existing percent-encodings intact, so an issuer path
+    // with escapes is carried over unchanged.
+    let mut url = issuer.clone();
+    url.set_path(&well_known);
+    Ok(url)
 }
 
 /// Builds the well-known url of a provider document for an issuer.
@@ -214,7 +295,6 @@ mod test {
 
     #[test]
     fn well_known_url_appends_to_the_issuer_path() {
-        const SUFFIX: [&str; 2] = [".well-known", "openid-configuration"];
         let cases = [
             (
                 "https://example.com",
@@ -240,7 +320,7 @@ mod test {
         ];
 
         for (issuer, expected) in cases {
-            let actual = well_known_url(&url(issuer), &SUFFIX).expect("well known url");
+            let actual = well_known_url(&url(issuer), &WELL_KNOWN).expect("well known url");
             assert_eq!(actual, url(expected), "issuer {issuer}");
         }
     }
@@ -248,11 +328,88 @@ mod test {
     #[test]
     fn well_known_url_rejects_cannot_be_a_base_issuer() {
         let issuer = url("mailto:joe@example.com");
-        let err = well_known_url(&issuer, &[".well-known", "openid-configuration"]).unwrap_err();
+        let err = well_known_url(&issuer, &WELL_KNOWN).unwrap_err();
         assert!(
             matches!(err, Error::CannotBeABase),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn rfc8414_url_inserts_the_well_known_path_before_the_issuer_path() {
+        let cases = [
+            // Without a path component both transformations coincide, which is
+            // why that case needs no second request.
+            (
+                "https://example.com",
+                "https://example.com/.well-known/openid-configuration",
+            ),
+            (
+                "https://example.com/",
+                "https://example.com/.well-known/openid-configuration",
+            ),
+            (
+                "https://example.com/issuer1",
+                "https://example.com/.well-known/openid-configuration/issuer1",
+            ),
+            // A terminating slash is removed, as required by RFC 8414 3.1.
+            (
+                "https://example.com/issuer1/",
+                "https://example.com/.well-known/openid-configuration/issuer1",
+            ),
+            (
+                "https://example.com/a/b/",
+                "https://example.com/.well-known/openid-configuration/a/b",
+            ),
+            // Escapes in the issuer path are carried over, not re-encoded.
+            (
+                "https://example.com/a%20b/x",
+                "https://example.com/.well-known/openid-configuration/a%20b/x",
+            ),
+            // An issuer must not have a query; if one is there it stays put
+            // instead of ending up inside the well-known path.
+            (
+                "https://example.com/issuer1/?x=1",
+                "https://example.com/.well-known/openid-configuration/issuer1?x=1",
+            ),
+        ];
+
+        for (issuer, expected) in cases {
+            let actual = rfc8414_url(&url(issuer), &WELL_KNOWN).expect("rfc 8414 url");
+            assert_eq!(actual, url(expected), "issuer {issuer}");
+        }
+    }
+
+    #[test]
+    fn rfc8414_url_rejects_cannot_be_a_base_issuer() {
+        let issuer = url("mailto:joe@example.com");
+        let err = rfc8414_url(&issuer, &WELL_KNOWN).unwrap_err();
+        assert!(
+            matches!(err, Error::CannotBeABase),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn has_path_component_separates_root_issuers_from_pathed_ones() {
+        for root in ["https://example.com", "https://example.com/"] {
+            assert!(!has_path_component(&url(root)), "issuer {root}");
+            // Both transformations have to agree for the single request to be
+            // correct.
+            assert_eq!(
+                rfc8414_url(&url(root), &WELL_KNOWN).expect("rfc 8414 url"),
+                well_known_url(&url(root), &WELL_KNOWN).expect("well known url"),
+                "issuer {root}"
+            );
+        }
+
+        for pathed in [
+            "https://example.com/oidc",
+            "https://example.com/oidc/",
+            "https://example.com/a/b",
+        ] {
+            assert!(has_path_component(&url(pathed)), "issuer {pathed}");
+        }
     }
 
     #[test]
