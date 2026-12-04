@@ -399,7 +399,7 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
                 SignatureAlgorithm::ES256
                 | SignatureAlgorithm::ES384
                 | SignatureAlgorithm::ES512 => Ok(params.jws_public_key_secret()),
-                _ => wrong_key!("ES256 } ES384 | ES512", alg),
+                _ => wrong_key!("ES256 | ES384 | ES512", alg),
             },
             AlgorithmParameters::OctetKeyPair(_) => Err(Decode::UnsupportedOctetKeyPair.into()),
         }?;
