@@ -345,7 +345,6 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
     ///   header mismatch
     /// - [Jose::WrongKeyType] if the specified key alg isn't a signature
     ///   algorithm
-    /// - [Decode::UnsupportedEllipticCurve] if the alg is cryptographic curve
     /// - [Decode::UnsupportedOctetKeyPair] if the alg is octet key pair
     /// - [Error::Jose] error if decoding fails
     pub fn decode_token<T: CompactJson>(&self, token: &mut IdToken<T>) -> Result<(), Error> {
@@ -396,7 +395,12 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
                 | SignatureAlgorithm::RS512 => Ok(params.jws_public_key_secret()),
                 _ => wrong_key!("RS256 | RS384 | RS512", alg),
             },
-            AlgorithmParameters::EllipticCurve(_) => Err(Decode::UnsupportedEllipticCurve.into()),
+            AlgorithmParameters::EllipticCurve(ref params) => match alg {
+                SignatureAlgorithm::ES256
+                | SignatureAlgorithm::ES384
+                | SignatureAlgorithm::ES512 => Ok(params.jws_public_key_secret()),
+                _ => wrong_key!("ES256 | ES384 | ES512", alg),
+            },
             AlgorithmParameters::OctetKeyPair(_) => Err(Decode::UnsupportedOctetKeyPair.into()),
         }?;
 
