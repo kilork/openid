@@ -253,9 +253,6 @@ pub enum Decode {
     /// JWK Set is empty.
     #[error("JWK Set is empty")]
     EmptySet,
-    /// No support for EC keys yet.
-    #[error("No support for EC keys yet")]
-    UnsupportedEllipticCurve,
     /// No support for Octet key pair yet.
     #[error("No support for Octet key pair yet")]
     UnsupportedOctetKeyPair,
