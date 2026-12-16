@@ -64,11 +64,14 @@ const WELL_KNOWN: [&str; 2] = [".well-known", "openid-configuration"];
 /// 3](https://www.rfc-editor.org/rfc/rfc8414.html#section-3) is tried first and
 /// the location of [OpenID Connect Discovery
 /// 4.1](https://openid.net/specs/openid-connect-discovery-1_0.html#ProviderConfigurationRequest)
-/// is used only when the first one does not exist, as [RFC 8414
-/// 5](https://www.rfc-editor.org/rfc/rfc8414.html#section-5) requests. This
-/// costs one extra request for providers that publish their document only in
-/// the OpenID Connect location, e.g. Keycloak; issuers without a path component
-/// are not affected, since both transformations produce the same url for them.
+/// is used as fallback, as [RFC 8414
+/// 5](https://www.rfc-editor.org/rfc/rfc8414.html#section-5) requests. The
+/// fallback is taken when the first location answers with a 4xx status: the RFC
+/// requires falling back when retrieval fails without mandating a status code,
+/// and providers such as AWS Cognito answer 400. This costs one extra request
+/// for providers that publish their document only in the OpenID Connect
+/// location, e.g. Keycloak; issuers without a path component are not affected,
+/// since both transformations produce the same url for them.
 ///
 /// The issuer and the urls it returns are checked with `security`: a
 /// development provider reached over plain http has to opt in with
@@ -78,7 +81,8 @@ const WELL_KNOWN: [&str; 2] = [".well-known", "openid-configuration"];
 ///
 /// - [Error::Insecure] if the issuer is not https and https is required
 /// - [Error::CannotBeABase] if the issuer url cannot be used as a base url
-/// - [Error::Http] if a request fails, or if neither metadata location exists
+/// - [Error::Http] if a request fails, or if neither metadata location can be
+///   retrieved
 /// - [Error::ClientError] if a response is too big or is not valid JSON
 /// - [Error::Validation] if the discovered issuer mismatches the requested
 ///   issuer
@@ -93,15 +97,25 @@ pub async fn discover(
         let rfc8414 = rfc8414_url(&issuer, &WELL_KNOWN)?;
         match config_at(client, rfc8414, &issuer).await {
             Ok(config) => return Ok(config),
-            // Only a missing document makes the OpenID Connect location worth
-            // trying; a mismatch or a broken response must not.
-            Err(Error::Http(err)) if err.status() == Some(StatusCode::NOT_FOUND) => {}
+            // Only an unavailable document makes the OpenID Connect location
+            // worth trying; a mismatch or a broken response must not.
+            Err(Error::Http(err)) if should_fallback_to_oidc(err.status()) => {}
             Err(err) => return Err(err),
         }
     }
 
     let well_known = well_known_url(&issuer, &WELL_KNOWN)?;
     config_at(client, well_known, &issuer).await
+}
+
+/// Whether a failed fetch of the RFC 8414 metadata location should fall back to
+/// the OpenID Connect Discovery location.
+///
+/// RFC 8414 5 requires falling back when retrieval fails without mandating
+/// 404, so any 4xx status counts as the document not being available there.
+/// Server errors and transport failures are not retried at another location.
+fn should_fallback_to_oidc(status: Option<StatusCode>) -> bool {
+    status.is_some_and(|status| status.is_client_error())
 }
 
 /// Fetches the provider configuration document from `url` and validates it
@@ -410,6 +424,20 @@ mod test {
         ] {
             assert!(has_path_component(&url(pathed)), "issuer {pathed}");
         }
+    }
+
+    #[test]
+    fn fallback_to_oidc_on_any_4xx_status() {
+        assert!(should_fallback_to_oidc(Some(StatusCode::BAD_REQUEST)));
+        assert!(should_fallback_to_oidc(Some(StatusCode::UNAUTHORIZED)));
+        assert!(should_fallback_to_oidc(Some(StatusCode::FORBIDDEN)));
+        assert!(should_fallback_to_oidc(Some(StatusCode::NOT_FOUND)));
+
+        assert!(!should_fallback_to_oidc(Some(
+            StatusCode::INTERNAL_SERVER_ERROR
+        )));
+        assert!(!should_fallback_to_oidc(Some(StatusCode::BAD_GATEWAY)));
+        assert!(!should_fallback_to_oidc(None));
     }
 
     #[test]
