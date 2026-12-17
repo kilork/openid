@@ -18,6 +18,15 @@ impl fmt::Debug for Redacted<'_> {
     }
 }
 
+/// Prints a present JWT without its compact contents.
+pub(crate) struct RedactedJwt;
+
+impl fmt::Debug for RedactedJwt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<jwt>")
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;

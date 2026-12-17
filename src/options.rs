@@ -1,15 +1,19 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, fmt};
 
 use chrono::Duration;
 
-use crate::{Display, Prompt, response_mode::ResponseMode};
+use crate::{Display, Prompt, redact::RedactedJwt, response_mode::ResponseMode};
 
 /// Optional request parameters.
 ///
 /// The request parameters that [OpenID specifies](https://openid.net/specs/openid-connect-core-1_0.html#AuthRequest) for the auth URI.
 /// Derives Default, so remember to ..Default::default() after you specify what
 /// you want.
-#[derive(Default, Debug)]
+///
+/// The `id_token_hint` is redacted by the [Debug](std::fmt::Debug)
+/// implementation, so options can be formatted into a log without leaking the
+/// ID token.
+#[derive(Default)]
 pub struct Options {
     /// REQUIRED. OpenID Connect requests MUST contain the `openid` scope value.
     ///
@@ -124,4 +128,66 @@ pub struct Options {
     /// that would be requested is the default mode specified for the Response
     /// Type.
     pub response_mode: Option<ResponseMode>,
+}
+
+/// The ID token hint is redacted.
+impl fmt::Debug for Options {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Options")
+            .field("scope", &self.scope)
+            .field("state", &self.state)
+            .field("nonce", &self.nonce)
+            .field("display", &self.display)
+            .field("prompt", &self.prompt)
+            .field("max_age", &self.max_age)
+            .field("ui_locales", &self.ui_locales)
+            .field("claims_locales", &self.claims_locales)
+            .field(
+                "id_token_hint",
+                &self.id_token_hint.as_ref().map(|_| RedactedJwt),
+            )
+            .field("login_hint", &self.login_hint)
+            .field("acr_values", &self.acr_values)
+            .field("response_mode", &self.response_mode)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_redacts_the_id_token_hint() {
+        let options = Options {
+            scope: Some(String::from("openid profile")),
+            state: Some(String::from("state_value")),
+            id_token_hint: Some(String::from("header.payload.signature")),
+            ..Default::default()
+        };
+
+        let rendered = format!("{options:?}");
+        assert!(
+            !rendered.contains("header.payload.signature"),
+            "the id_token_hint leaked into the debug output: {rendered}"
+        );
+        assert!(
+            rendered.contains("id_token_hint: Some(<jwt>)"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("scope: Some(\"openid profile\")"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("state: Some(\"state_value\")"),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn debug_keeps_a_missing_id_token_hint_as_none() {
+        let rendered = format!("{:?}", Options::default());
+        assert!(rendered.contains("id_token_hint: None"), "{rendered}");
+    }
 }

@@ -1,16 +1,22 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::redact::{Redacted, RedactedJwt};
+
 /// The bearer token type.
+///
+/// Access tokens, refresh tokens and ID tokens are redacted by the
+/// [Debug](std::fmt::Debug) implementation, so a bearer can be formatted into
+/// a log without leaking a credential.
 ///
 /// See:
 /// - [OpenID Connect Core 1.0](https://openid.net/specs/openid-connect-core-1_0.html#TokenResponse)
 /// - [RFC 6750](http://tools.ietf.org/html/rfc6750).
 /// - [RFC 6749 5.1](https://datatracker.ietf.org/doc/html/rfc6749#section-5.1)
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[derive(Deserialize, Serialize, Clone, PartialEq, Eq)]
 pub struct Bearer {
     /// The access token issued by the authorization server.
     ///
@@ -54,6 +60,26 @@ pub struct Bearer {
     /// response.
     #[serde(flatten)]
     pub extra: Option<HashMap<String, Value>>,
+}
+
+/// The tokens are redacted. The other fields stay printable so the output is
+/// still useful when debugging a flow.
+impl fmt::Debug for Bearer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Bearer")
+            .field("access_token", &Redacted(&self.access_token))
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("state", &self.state)
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_deref().map(Redacted),
+            )
+            .field("expires_in", &self.expires_in)
+            .field("id_token", &self.id_token.as_ref().map(|_| RedactedJwt))
+            .field("extra", &self.extra)
+            .finish()
+    }
 }
 
 fn expires_in<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
@@ -203,5 +229,67 @@ mod tests {
         assert_eq!(None, bearer.scope);
         assert_eq!(None, bearer.refresh_token);
         assert_eq!(Some(3600), bearer.expires_in);
+    }
+
+    fn bearer_with_tokens() -> Bearer {
+        Bearer {
+            access_token: String::from("access_secret"),
+            token_type: String::from("Bearer"),
+            scope: Some(String::from("openid profile")),
+            state: Some(String::from("state_value")),
+            refresh_token: Some(String::from("refresh_secret")),
+            expires_in: Some(3600),
+            id_token: Some(String::from("header.payload.signature")),
+            extra: None,
+        }
+    }
+
+    #[test]
+    fn debug_redacts_tokens_and_keeps_metadata() {
+        let rendered = format!("{:?}", bearer_with_tokens());
+        for secret in [
+            "access_secret",
+            "refresh_secret",
+            "header.payload.signature",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "a token leaked into the debug output: {rendered}"
+            );
+        }
+        assert!(rendered.contains("access_token: ****"), "{rendered}");
+        assert!(rendered.contains("refresh_token: Some(****)"), "{rendered}");
+        assert!(rendered.contains("id_token: Some(<jwt>)"), "{rendered}");
+        assert!(rendered.contains("token_type: \"Bearer\""), "{rendered}");
+        assert!(
+            rendered.contains("scope: Some(\"openid profile\")"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("state: Some(\"state_value\")"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("expires_in: Some(3600)"), "{rendered}");
+    }
+
+    #[test]
+    fn debug_keeps_missing_optional_tokens_as_none() {
+        let mut bearer = bearer_with_tokens();
+        bearer.refresh_token = None;
+        bearer.id_token = None;
+
+        let rendered = format!("{bearer:?}");
+        assert!(rendered.contains("refresh_token: None"), "{rendered}");
+        assert!(rendered.contains("id_token: None"), "{rendered}");
+        assert!(!rendered.contains("access_secret"), "{rendered}");
+    }
+
+    #[test]
+    fn debug_of_temporal_bearer_guard_redacts_tokens() {
+        let guard: TemporalBearerGuard = bearer_with_tokens().into();
+        let rendered = format!("{guard:?}");
+        assert!(!rendered.contains("access_secret"), "{rendered}");
+        assert!(!rendered.contains("refresh_secret"), "{rendered}");
+        assert!(!rendered.contains("header.payload.signature"), "{rendered}");
     }
 }
