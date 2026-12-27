@@ -48,9 +48,32 @@ jobs:
           command: check
           arguments: --all-features
           command-arguments: advisories
+  examples:
+    name: Examples
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    # The README example is generated from openid-examples/examples/warp.rs
+    # at release time, and release.sh builds that repository against this
+    # crate before publishing. Build it here on every change, against the
+    # crate as it is in this checkout, so that an API change which breaks the
+    # example fails the pull request instead of the release. The example
+    # repository patches the dependency to `../openid`, the sibling path used
+    # below.
+    - uses: actions/checkout@v4
+      with:
+        repository: kilork/openid-examples
+        ref: main
+        path: openid-examples
+    - uses: dtolnay/rust-toolchain@1.85.1
+    - name: Build the example against this checkout
+      run: cargo build --example warp
+      working-directory: openid-examples
   publish:
     name: Publish
     if: startsWith( github.ref, 'refs/tags/v' )
     uses: ./.github/workflows/release.yml
-    needs: build
+    needs: [ build, examples ]
     secrets: inherit

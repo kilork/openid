@@ -191,7 +191,14 @@ async fn request_token(
 
     if let Some(id_token) = token.id_token.as_mut() {
         oidc_client.decode_token(id_token)?;
-        oidc_client.validate_token(id_token, None, None)?;
+        // Validates the issuer, audience, nonce and expiry, and binds the
+        // ID token to the access token it was issued with through `at_hash`.
+        oidc_client.validate_token_for_access_token(
+            id_token,
+            &token.bearer.access_token,
+            None,
+            None,
+        )?;
         info!("token: {id_token:?}");
     } else {
         return Ok(None);
@@ -323,6 +330,13 @@ async fn reply_authorize(oidc_client: Arc<OpenIDClient>) -> Result<impl warp::Re
     // The authorization endpoint must use https unless the client opted in to
     // insecure endpoints; the client above was discovered over https, so an
     // error here means the provider's configuration changed underneath us.
+    //
+    // `auth_url` reuses the client's PKCE verifier for every login it serves,
+    // which is only safe for a single login. A server like this one, shared by
+    // many users, must give each login its own verifier with
+    // `auth_url_with_new_pkce`, keep the returned `Pkce` with that login's
+    // session and pass its verifier to `request_token_pkce` when the code
+    // arrives. This example keeps the simpler call to stay readable.
     let auth_url = match oidc_client.auth_url(&Options {
         scope: Some("openid email profile".into()),
         state: Some(origin_url),
