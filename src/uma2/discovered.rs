@@ -5,7 +5,7 @@ use crate::{
     Claims, Client, Config, Configurable, Provider,
     discovered::well_known_url,
     error::Error,
-    security::EndpointSecurity,
+    security::{EndpointOrigin, EndpointSecurity},
     uma2::{Uma2Config, Uma2Provider},
 };
 
@@ -67,14 +67,55 @@ impl<C: CompactJson + Claims> Client<DiscoveredUma2, C> {
     /// - [Error::ClientError] if a response is too big or is not valid JSON
     /// - [Error::Validation] if the discovered issuer mismatches the requested
     ///   issuer
+    ///
+    /// The endpoints the document names are trusted on whatever host they
+    /// name; to require them to be on the issuer's origin use
+    /// [Client::discover_uma2_with_issuer_origin].
     pub async fn discover_uma2(
         id: String,
         secret: String,
         redirect: impl Into<Option<String>>,
         issuer: Url,
     ) -> Result<Self, Error> {
-        Self::discover_uma2_internal(EndpointSecurity::RequireHttps, id, secret, redirect, issuer)
-            .await
+        Self::discover_uma2_internal(
+            EndpointSecurity::RequireHttps,
+            EndpointOrigin::AllowForeign,
+            id,
+            secret,
+            redirect,
+            issuer,
+        )
+        .await
+    }
+
+    /// Same as [Client::discover_uma2], but also requires every endpoint of
+    /// the discovery document, the UMA2 ones included, to be on the issuer's
+    /// origin.
+    ///
+    /// See [Client::discover_with_issuer_origin]; the UMA2 endpoints receive
+    /// bearer tokens in addition to the client secret.
+    ///
+    /// # Errors
+    ///
+    /// - [Error::Validation] with
+    ///   [Mismatch::EndpointOrigin](crate::error::Mismatch::EndpointOrigin) if
+    ///   an endpoint is not on the issuer's origin
+    /// - the errors of [Client::discover_uma2]
+    pub async fn discover_uma2_with_issuer_origin(
+        id: String,
+        secret: String,
+        redirect: impl Into<Option<String>>,
+        issuer: Url,
+    ) -> Result<Self, Error> {
+        Self::discover_uma2_internal(
+            EndpointSecurity::RequireHttps,
+            EndpointOrigin::RequireIssuerOrigin,
+            id,
+            secret,
+            redirect,
+            issuer,
+        )
+        .await
     }
 
     /// Same as [Client::discover_uma2], but allows provider endpoints that are
@@ -92,6 +133,7 @@ impl<C: CompactJson + Claims> Client<DiscoveredUma2, C> {
     ) -> Result<Self, Error> {
         Self::discover_uma2_internal(
             EndpointSecurity::AllowInsecure,
+            EndpointOrigin::AllowForeign,
             id,
             secret,
             redirect,
@@ -102,13 +144,15 @@ impl<C: CompactJson + Claims> Client<DiscoveredUma2, C> {
 
     async fn discover_uma2_internal(
         security: EndpointSecurity,
+        origin: EndpointOrigin,
         id: String,
         secret: String,
         redirect: impl Into<Option<String>>,
         issuer: Url,
     ) -> Result<Self, Error> {
         let http_client = reqwest::Client::new();
-        let uma2_config = discover_uma2_with_security(&http_client, &issuer, security).await?;
+        let uma2_config =
+            discover_uma2_with_security(&http_client, &issuer, security, origin).await?;
         let jwks_uri = uma2_config.config.jwks_uri.clone();
         let jwks = match security {
             EndpointSecurity::RequireHttps => {
@@ -152,7 +196,13 @@ const WELL_KNOWN_SUFFIX: [&str; 2] = [".well-known", "uma2-configuration"];
 /// - [Error::Validation] if the discovered issuer mismatches the requested
 ///   issuer
 pub async fn discover_uma2(client: &reqwest::Client, issuer: &Url) -> Result<Uma2Config, Error> {
-    discover_uma2_with_security(client, issuer, EndpointSecurity::RequireHttps).await
+    discover_uma2_with_security(
+        client,
+        issuer,
+        EndpointSecurity::RequireHttps,
+        EndpointOrigin::AllowForeign,
+    )
+    .await
 }
 
 /// Same as [discover_uma2], but allows an issuer that is not https.
@@ -164,7 +214,13 @@ pub async fn discover_uma2_insecure(
     client: &reqwest::Client,
     issuer: &Url,
 ) -> Result<Uma2Config, Error> {
-    discover_uma2_with_security(client, issuer, EndpointSecurity::AllowInsecure).await
+    discover_uma2_with_security(
+        client,
+        issuer,
+        EndpointSecurity::AllowInsecure,
+        EndpointOrigin::AllowForeign,
+    )
+    .await
 }
 
 /// Discovers the UMA2 provider configuration with the given endpoint security
@@ -184,12 +240,28 @@ pub(crate) async fn discover_uma2_with_security(
     client: &reqwest::Client,
     issuer: &Url,
     security: EndpointSecurity,
+    origin: EndpointOrigin,
 ) -> Result<Uma2Config, Error> {
     security.check(issuer).map_err(Error::Insecure)?;
     let well_known = well_known_url(issuer, &WELL_KNOWN_SUFFIX)?;
     let resp = client.get(well_known).send().await?.error_for_status()?;
     let config: Uma2Config = crate::http::json(resp).await.map_err(Error::from)?;
     crate::discovered::validate_discovered_issuer(issuer, &config.config.issuer)?;
+    crate::discovered::validate_endpoint_origins(
+        issuer,
+        [
+            Some(&config.config.authorization_endpoint),
+            Some(&config.config.token_endpoint),
+            Some(&config.config.jwks_uri),
+            config.resource_registration_endpoint.as_ref(),
+            config.permission_endpoint.as_ref(),
+            config.policy_endpoint.as_ref(),
+            config.introspection_endpoint.as_ref(),
+        ]
+        .into_iter()
+        .flatten(),
+        origin,
+    )?;
     Ok(config)
 }
 

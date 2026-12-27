@@ -23,6 +23,43 @@ pub(crate) enum EndpointSecurity {
     AllowInsecure,
 }
 
+/// Whether discovered provider endpoints must share the issuer's origin.
+///
+/// The issuer check of discovery makes the *document* trustworthy; this policy
+/// optionally extends that trust to where the client actually sends
+/// credentials. With [EndpointOrigin::AllowForeign] (what [Client::discover]
+/// uses) the endpoints the document names are trusted on any host, which is
+/// what the large providers need: Google serves its token endpoint on
+/// `oauth2.googleapis.com` and Microsoft its userinfo endpoint on
+/// `graph.microsoft.com`, with the issuer on another host. With
+/// [EndpointOrigin::RequireIssuerOrigin] (what
+/// `Client::discover_with_issuer_origin` uses) every endpoint the client sends
+/// credentials to or takes its trust from must have the scheme, host and port
+/// of the issuer, so a document that points the token endpoint or `jwks_uri`
+/// at another host is refused instead of receiving the client secret or
+/// becoming the signing trust root.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum EndpointOrigin {
+    /// Discovered endpoints must have the issuer's origin.
+    RequireIssuerOrigin,
+    /// Discovered endpoints may be on any host.
+    #[default]
+    AllowForeign,
+}
+
+impl EndpointOrigin {
+    /// Returns `Ok` if this policy allows the endpoint, the endpoint
+    /// otherwise, for the caller to report.
+    pub(crate) fn check<'e>(self, issuer: &Url, endpoint: &'e Url) -> Result<(), &'e Url> {
+        match self {
+            EndpointOrigin::RequireIssuerOrigin if endpoint.origin() != issuer.origin() => {
+                Err(endpoint)
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 impl EndpointSecurity {
     /// Returns the url if this policy allows it, the url as an error otherwise.
     ///

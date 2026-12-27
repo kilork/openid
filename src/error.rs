@@ -305,6 +305,15 @@ pub enum Mismatch {
         /// Actual value.
         actual: String,
     },
+    /// A discovered endpoint is not on the issuer's origin. The expected value
+    /// is the issuer's origin, the actual one the endpoint url.
+    #[error("Endpoint is not on the issuer's origin '{expected}': '{actual}'")]
+    EndpointOrigin {
+        /// Issuer origin.
+        expected: String,
+        /// Endpoint url.
+        actual: String,
+    },
     /// Given nonce does not match token nonce.
     #[error("Given nonce does not match token nonce: '{expected}', '{actual}'")]
     Nonce {
