@@ -48,14 +48,14 @@ Add dependency to Cargo.toml:
 
 ```toml
 [dependencies]
-openid = "0.27"
+openid = "0.28"
 ```
 
 By default we use native tls, if you want to use `rustls`:
 
 ```toml
 [dependencies]
-openid = { version = "0.27", default-features = false, features = ["rustls"] }
+openid = { version = "0.28", default-features = false, features = ["rustls"] }
 ```
 
 ### Use case: [Warp](https://crates.io/crates/warp) web server with [JHipster](https://www.jhipster.tech/) generated frontend and [Google OpenID Connect](https://developers.google.com/identity/protocols/OpenIDConnect)
@@ -70,7 +70,7 @@ anyhow = "1.0"
 cookie = "0.18"
 dotenv = "0.15"
 log = "0.4"
-openid = "0.27"
+openid = "0.28"
 pretty_env_logger = "0.5"
 reqwest = "0.13"
 serde = { version = "1", default-features = false, features = [ "derive" ] }
@@ -97,7 +97,7 @@ use warp::{
 use openid::{Client, Discovered, DiscoveredClient, Options, StandardClaims, Token, Userinfo};
 use openid_examples::{
     INDEX_HTML,
-    entity::{LoginQuery, Sessions, User},
+    entity::{LoginAttempt, LoginAttempts, LoginQuery, Sessions, User},
 };
 
 type OpenIDClient = Client<Discovered, StandardClaims>;
@@ -138,8 +138,12 @@ async fn main() -> anyhow::Result<()> {
     let with_client = |client: Arc<Client<_>>| warp::any().map(move || client.clone());
 
     let sessions = Arc::new(RwLock::new(Sessions::default()));
+    let attempts = Arc::new(RwLock::new(LoginAttempts::default()));
 
     let with_sessions = |sessions: Arc<RwLock<Sessions>>| warp::any().map(move || sessions.clone());
+
+    let with_attempts =
+        |attempts: Arc<RwLock<LoginAttempts>>| warp::any().map(move || attempts.clone());
 
     let index = warp::path::end()
         .and(warp::get())
@@ -148,12 +152,14 @@ async fn main() -> anyhow::Result<()> {
     let authorize = warp::path!("oauth2" / "authorization" / "oidc")
         .and(warp::get())
         .and(with_client(client.clone()))
+        .and(with_attempts(attempts.clone()))
         .and_then(reply_authorize);
 
     let login = warp::path!("login" / "oauth2" / "code" / "oidc")
         .and(warp::get())
         .and(with_client(client.clone()))
         .and(warp::query::<LoginQuery>())
+        .and(with_attempts(attempts))
         .and(with_sessions(sessions.clone()))
         .and_then(reply_login);
 
@@ -183,40 +189,69 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Redeems the authorization code of the login started with `attempt`.
+///
+/// The code is redeemed with that login's own PKCE verifier, and the ID token
+/// is checked against that login's own nonce, so a code or an ID token from
+/// one login cannot complete another.
 async fn request_token(
     oidc_client: &OpenIDClient,
-    login_query: &LoginQuery,
+    code: &str,
+    attempt: &LoginAttempt,
 ) -> anyhow::Result<Option<(Token, Userinfo)>> {
-    let mut token: Token = oidc_client.request_token(&login_query.code).await?.into();
+    let bearer = oidc_client
+        .request_token_pkce(code, Some(attempt.code_verifier()))
+        .await?;
+    let mut token: Token = bearer.into();
 
     if let Some(id_token) = token.id_token.as_mut() {
         oidc_client.decode_token(id_token)?;
-        // Validates the issuer, audience, nonce and expiry, and binds the
-        // ID token to the access token it was issued with through `at_hash`.
+        // Validates the issuer, audience, nonce and expiry, and binds the ID
+        // token to the access token it was issued with through `at_hash`.
         oidc_client.validate_token_for_access_token(
             id_token,
             &token.bearer.access_token,
-            None,
+            Some(attempt.nonce()),
             None,
         )?;
-        info!("token: {id_token:?}");
     } else {
         return Ok(None);
     }
 
     let userinfo = oidc_client.request_userinfo(&token).await?;
 
-    info!("user info: {userinfo:?}");
-
     Ok(Some((token, userinfo)))
+}
+
+/// The session cookie: readable by the server only, sent by the browser on
+/// same-site requests and on top-level navigations from other sites, which
+/// the login callback is, and never over plain http.
+fn session_cookie(id: &str) -> String {
+    ::cookie::Cookie::build((EXAMPLE_COOKIE, id))
+        .path("/")
+        .http_only(true)
+        .same_site(::cookie::SameSite::Lax)
+        .secure(true)
+        .build()
+        .to_string()
 }
 
 async fn reply_login(
     oidc_client: Arc<OpenIDClient>,
     login_query: LoginQuery,
+    attempts: Arc<RwLock<LoginAttempts>>,
     sessions: Arc<RwLock<Sessions>>,
 ) -> Result<impl warp::Reply, Infallible> {
-    let request_token = request_token(&oidc_client, &login_query).await;
+    // The state is what binds the callback to the login this server started:
+    // a code without a state the server issued, or with one that was already
+    // used or expired, is not a login of ours.
+    let Some(state) = login_query.state.as_deref() else {
+        return response_unauthorized();
+    };
+    let Some(attempt) = attempts.write().await.take(state) else {
+        return response_unauthorized();
+    };
+    let request_token = request_token(&oidc_client, &login_query.code, &attempt).await;
     match request_token {
         Ok(Some((token, user_info))) => {
             let id = uuid::Uuid::new_v4().to_string();
@@ -236,11 +271,7 @@ async fn reply_login(
                 authorities: vec!["ROLE_USER".to_string()],
             };
 
-            let authorization_cookie = ::cookie::Cookie::build((EXAMPLE_COOKIE, &id))
-                .path("/")
-                .http_only(true)
-                .build()
-                .to_string();
+            let authorization_cookie = session_cookie(&id);
 
             sessions
                 .write()
@@ -248,11 +279,12 @@ async fn reply_login(
                 .map
                 .insert(id, (user, token, user_info));
 
-            let redirect_url = login_query.state.clone().unwrap_or_else(|| host("/"));
-
+            // The browser is sent to a fixed page of this server: a redirect
+            // target taken from the callback's query would let anyone choose
+            // where a logged-in user lands.
             Ok(Response::builder()
-                .status(StatusCode::MOVED_PERMANENTLY)
-                .header(warp::http::header::LOCATION, redirect_url)
+                .status(StatusCode::FOUND)
+                .header(warp::http::header::LOCATION, "/")
                 .header(warp::http::header::SET_COOKIE, authorization_cookie)
                 .body("")
                 .unwrap())
@@ -289,9 +321,11 @@ async fn reply_logout(
     let session_removed = sessions.write().await.map.remove(&id);
 
     if let Some(id_token) = session_removed.and_then(|(_, token, _)| token.bearer.id_token) {
-        let authorization_cookie = ::cookie::Cookie::build((EXAMPLE_COOKIE, &id))
+        let authorization_cookie = ::cookie::Cookie::build((EXAMPLE_COOKIE, id))
             .path("/")
             .http_only(true)
+            .same_site(::cookie::SameSite::Lax)
+            .secure(true)
             .max_age(Duration::seconds(-1))
             .build()
             .to_string();
@@ -324,40 +358,49 @@ async fn reply_logout(
     }
 }
 
-async fn reply_authorize(oidc_client: Arc<OpenIDClient>) -> Result<impl warp::Reply, Infallible> {
-    let origin_url = env::var("ORIGIN").unwrap_or_else(|_| host(""));
+/// Starts a login: each one gets its own `state`, PKCE verifier and nonce,
+/// which the callback in [reply_login] checks, so that one client shared by
+/// all users still gives every user a login nobody else can complete or reuse.
+async fn reply_authorize(
+    oidc_client: Arc<OpenIDClient>,
+    attempts: Arc<RwLock<LoginAttempts>>,
+) -> Result<impl warp::Reply, Infallible> {
+    // Unguessable by an attacker who wants to make a browser complete someone
+    // else's login, and not a redirect target: the callback goes to a fixed
+    // page of this server.
+    let state = uuid::Uuid::new_v4().to_string();
+    let nonce = uuid::Uuid::new_v4().to_string();
 
     // The authorization endpoint must use https unless the client opted in to
     // insecure endpoints; the client above was discovered over https, so an
     // error here means the provider's configuration changed underneath us.
-    //
-    // `auth_url` reuses the client's PKCE verifier for every login it serves,
-    // which is only safe for a single login. A server like this one, shared by
-    // many users, must give each login its own verifier with
-    // `auth_url_with_new_pkce`, keep the returned `Pkce` with that login's
-    // session and pass its verifier to `request_token_pkce` when the code
-    // arrives. This example keeps the simpler call to stay readable.
-    let auth_url = match oidc_client.auth_url(&Options {
+    let (auth_url, pkce) = match oidc_client.auth_url_with_new_pkce(&Options {
         scope: Some("openid email profile".into()),
-        state: Some(origin_url),
+        state: Some(state.clone()),
+        nonce: Some(nonce.clone()),
         ..Default::default()
     }) {
-        Ok(auth_url) => auth_url,
+        Ok(url_and_pkce) => url_and_pkce,
         Err(err) => {
             error!("authorize: {err}");
             return response_unauthorized();
         }
     };
+    attempts.write().await.start(state, pkce, nonce);
 
-    info!("authorize: {auth_url}");
+    // Not the url: it carries the state and the nonce of this login.
+    info!("authorize: login started");
 
-    let url: String = auth_url.into();
+    redirect(auth_url.to_string())
+}
 
-    Ok(warp::reply::with_header(
-        StatusCode::FOUND,
-        warp::http::header::LOCATION,
-        url,
-    ))
+/// A redirect to `location`, a url of this server or of the provider.
+fn redirect(location: String) -> Result<Response<&'static str>, Infallible> {
+    Ok(Response::builder()
+        .status(StatusCode::FOUND)
+        .header(warp::http::header::LOCATION, location)
+        .body("")
+        .unwrap())
 }
 
 #[derive(Debug)]
@@ -408,4 +451,4 @@ pub fn host(path: &str) -> String {
 }
 ```
 
-See full example: [openid-examples: warp](https://github.com/kilork/openid-examples/blob/v0.27/examples/warp.rs)
+See full example: [openid-examples: warp](https://github.com/kilork/openid-examples/blob/v0.28/examples/warp.rs)
