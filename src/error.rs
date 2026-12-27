@@ -314,6 +314,15 @@ pub enum Mismatch {
         /// Endpoint url.
         actual: String,
     },
+    /// The issuer is not a valid OpenID Connect issuer identifier: it has a
+    /// query or a fragment, or it is not https when only https is allowed.
+    #[error("Invalid issuer '{issuer}': {reason}")]
+    InvalidIssuer {
+        /// The rejected issuer.
+        issuer: String,
+        /// Why it was rejected.
+        reason: String,
+    },
     /// Given nonce does not match token nonce.
     #[error("Given nonce does not match token nonce: '{expected}', '{actual}'")]
     Nonce {

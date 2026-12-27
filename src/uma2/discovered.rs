@@ -246,7 +246,7 @@ pub(crate) async fn discover_uma2_with_security(
     let well_known = well_known_url(issuer, &WELL_KNOWN_SUFFIX)?;
     let resp = client.get(well_known).send().await?.error_for_status()?;
     let config: Uma2Config = crate::http::json(resp).await.map_err(Error::from)?;
-    crate::discovered::validate_discovered_issuer(issuer, &config.config.issuer)?;
+    crate::discovered::validate_discovered_issuer(issuer, &config.config.issuer, security)?;
     crate::discovered::validate_endpoint_origins(
         issuer,
         [
@@ -306,18 +306,27 @@ mod test {
         // The terminating slash is only dropped for the well-known url; the
         // discovered issuer must still match what the caller asked for.
         let requested = url("https://example.com/auth/realms/test/");
-        assert!(crate::discovered::validate_discovered_issuer(&requested, &requested).is_ok());
         assert!(
             crate::discovered::validate_discovered_issuer(
                 &requested,
-                &url("https://example.com/auth/realms/test")
+                &requested,
+                EndpointSecurity::RequireHttps
+            )
+            .is_ok()
+        );
+        assert!(
+            crate::discovered::validate_discovered_issuer(
+                &requested,
+                &url("https://example.com/auth/realms/test"),
+                EndpointSecurity::RequireHttps
             )
             .is_err()
         );
         assert!(
             crate::discovered::validate_discovered_issuer(
                 &requested,
-                &url("https://attacker.example/auth/realms/test/")
+                &url("https://attacker.example/auth/realms/test/"),
+                EndpointSecurity::RequireHttps
             )
             .is_err()
         );
