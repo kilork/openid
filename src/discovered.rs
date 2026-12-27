@@ -5,7 +5,7 @@ use url::Url;
 use crate::{
     Config, Configurable, Provider,
     error::{Error, Mismatch, Validation},
-    security::EndpointSecurity,
+    security::{EndpointOrigin, EndpointSecurity},
 };
 
 /// A discovered provider.
@@ -86,16 +86,19 @@ const WELL_KNOWN: [&str; 2] = [".well-known", "openid-configuration"];
 /// - [Error::ClientError] if a response is too big or is not valid JSON
 /// - [Error::Validation] if the discovered issuer mismatches the requested
 ///   issuer
+/// - [Error::Validation] if a discovered endpoint is not on the issuer's origin
+///   and `origin` requires it
 pub async fn discover(
     client: &Client,
     issuer: Url,
     security: EndpointSecurity,
+    origin: EndpointOrigin,
 ) -> Result<Config, Error> {
     security.check(&issuer).map_err(Error::Insecure)?;
 
     if has_path_component(&issuer) {
         let rfc8414 = rfc8414_url(&issuer, &WELL_KNOWN)?;
-        match config_at(client, rfc8414, &issuer).await {
+        match config_at(client, rfc8414, &issuer, origin).await {
             Ok(config) => return Ok(config),
             // Only an unavailable document makes the OpenID Connect location
             // worth trying; a mismatch or a broken response must not.
@@ -105,7 +108,7 @@ pub async fn discover(
     }
 
     let well_known = well_known_url(&issuer, &WELL_KNOWN)?;
-    config_at(client, well_known, &issuer).await
+    config_at(client, well_known, &issuer, origin).await
 }
 
 /// Whether a failed fetch of the RFC 8414 metadata location should fall back to
@@ -120,10 +123,16 @@ fn should_fallback_to_oidc(status: Option<StatusCode>) -> bool {
 
 /// Fetches the provider configuration document from `url` and validates it
 /// against the requested issuer.
-async fn config_at(client: &Client, url: Url, issuer: &Url) -> Result<Config, Error> {
+async fn config_at(
+    client: &Client,
+    url: Url,
+    issuer: &Url,
+    origin: EndpointOrigin,
+) -> Result<Config, Error> {
     let resp = client.get(url).send().await?.error_for_status()?;
     let config: Config = crate::http::json(resp).await.map_err(Error::from)?;
     validate_discovered_issuer(issuer, &config.issuer)?;
+    validate_discovered_endpoints(issuer, &config, origin)?;
     Ok(config)
 }
 
@@ -212,6 +221,66 @@ pub fn validate_discovered_issuer(requested: &Url, discovered: &Url) -> Result<(
         })
         .into())
     }
+}
+
+/// Validates that the endpoints the client sends credentials to or takes its
+/// trust from are on the issuer's origin: authorization, token, userinfo,
+/// introspection and JWK set.
+///
+/// The optional endpoints that carry no credentials or trust (`registration`,
+/// `service_documentation`, `op_policy_uri`, `op_tos_uri`, `end_session`) are
+/// not checked: the client either never requests them or only redirects the
+/// user's browser to them, which the issuer's document may legitimately place
+/// elsewhere.
+///
+/// # Errors
+///
+/// - [Error::Validation] with
+///   [Mismatch::EndpointOrigin](crate::error::Mismatch::EndpointOrigin) for the
+///   first endpoint on another origin
+pub fn validate_discovered_endpoints(
+    issuer: &Url,
+    config: &Config,
+    origin: EndpointOrigin,
+) -> Result<(), Error> {
+    validate_endpoint_origins(
+        issuer,
+        [
+            Some(&config.authorization_endpoint),
+            Some(&config.token_endpoint),
+            Some(&config.jwks_uri),
+            config.userinfo_endpoint.as_ref(),
+            config.introspection_endpoint.as_ref(),
+        ]
+        .into_iter()
+        .flatten(),
+        origin,
+    )
+}
+
+/// Validates that every url in `endpoints` is on the issuer's origin, as
+/// required by `origin`.
+///
+/// # Errors
+///
+/// - [Error::Validation] with
+///   [Mismatch::EndpointOrigin](crate::error::Mismatch::EndpointOrigin) for the
+///   first endpoint on another origin
+pub fn validate_endpoint_origins<'e>(
+    issuer: &Url,
+    endpoints: impl IntoIterator<Item = &'e Url>,
+    origin: EndpointOrigin,
+) -> Result<(), Error> {
+    for endpoint in endpoints {
+        if origin.check(issuer, endpoint).is_err() {
+            return Err(Validation::Mismatch(Mismatch::EndpointOrigin {
+                expected: issuer.origin().unicode_serialization(),
+                actual: endpoint.to_string(),
+            })
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// Get the JWK set from the given Url.
@@ -460,5 +529,110 @@ mod test {
             validate_discovered_issuer(&requested, &url("http://example.com/common/v2.0"))
                 .unwrap_err();
         assert!(mismatch.to_string().contains("issuer"));
+    }
+
+    /// A discovery document with every endpoint on the issuer's origin and
+    /// the optional endpoints absent.
+    fn config_with_endpoints(endpoints: &[(&str, &str)]) -> Config {
+        let mut value = serde_json::json!({
+            "issuer": "https://example.com",
+            "authorization_endpoint": "https://example.com/auth",
+            "token_endpoint": "https://example.com/token",
+            "jwks_uri": "https://example.com/jwks",
+            "response_types_supported": ["code"],
+            "subject_types_supported": ["public"],
+            "id_token_signing_alg_values_supported": ["RS256"],
+        });
+        for (field, endpoint) in endpoints {
+            value[field] = serde_json::Value::String((*endpoint).to_string());
+        }
+        serde_json::from_value(value).expect("valid config")
+    }
+
+    #[test]
+    fn discovered_endpoints_on_the_issuer_origin_are_accepted() {
+        let issuer = url("https://example.com");
+        for origin in [
+            EndpointOrigin::RequireIssuerOrigin,
+            EndpointOrigin::AllowForeign,
+        ] {
+            assert!(
+                validate_discovered_endpoints(
+                    &issuer,
+                    &config_with_endpoints(&[
+                        ("userinfo_endpoint", "https://example.com/userinfo"),
+                        ("introspection_endpoint", "https://example.com/introspect"),
+                    ]),
+                    origin
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn discovered_endpoint_on_another_origin_is_rejected() {
+        let issuer = url("https://example.com");
+        for (field, foreign) in [
+            ("token_endpoint", "https://attacker.example/token"),
+            ("jwks_uri", "https://attacker.example/jwks"),
+            ("authorization_endpoint", "https://attacker.example/auth"),
+            ("userinfo_endpoint", "https://attacker.example/userinfo"),
+            (
+                "introspection_endpoint",
+                "https://attacker.example/introspect",
+            ),
+        ] {
+            let err = validate_discovered_endpoints(
+                &issuer,
+                &config_with_endpoints(&[(field, foreign)]),
+                EndpointOrigin::RequireIssuerOrigin,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    Error::Validation(Validation::Mismatch(Mismatch::EndpointOrigin { expected, actual }))
+                        if expected == "https://example.com" && actual == foreign
+                ),
+                "{field}: unexpected error {err}"
+            );
+            // The same document is what the default discovery accepts.
+            assert!(
+                validate_discovered_endpoints(
+                    &issuer,
+                    &config_with_endpoints(&[(field, foreign)]),
+                    EndpointOrigin::AllowForeign
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_origin_compares_scheme_host_and_port_only() {
+        let issuer = url("https://example.com/oauth2");
+        // A different path on the same origin is the normal case.
+        assert!(
+            EndpointOrigin::RequireIssuerOrigin
+                .check(&issuer, &url("https://example.com/other/token"))
+                .is_ok()
+        );
+        // A different port or scheme is a different origin.
+        assert!(
+            EndpointOrigin::RequireIssuerOrigin
+                .check(&issuer, &url("https://example.com:8443/token"))
+                .is_err()
+        );
+        assert!(
+            EndpointOrigin::RequireIssuerOrigin
+                .check(&issuer, &url("http://example.com/token"))
+                .is_err()
+        );
+        assert!(
+            EndpointOrigin::AllowForeign
+                .check(&issuer, &url("https://attacker.example/token"))
+                .is_ok()
+        );
     }
 }

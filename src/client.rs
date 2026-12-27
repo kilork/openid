@@ -22,7 +22,7 @@ use crate::{
     },
     pkce::{Pkce, generate_s256_pkce},
     redact::Redacted,
-    security::EndpointSecurity,
+    security::{EndpointOrigin, EndpointSecurity},
     standard_claims_subject::StandardClaimsSubject,
     validation::{
         validate_token_aud, validate_token_exp, validate_token_issuer, validate_token_nonce,
@@ -120,6 +120,10 @@ impl<C: CompactJson + Claims> Client<Discovered, C> {
     /// - [Error::ClientError] if a response is too big or is not valid JSON
     /// - [Error::Validation] if the discovered issuer mismatches the requested
     ///   issuer
+    ///
+    /// The endpoints the document names are trusted on whatever host they
+    /// name; to require them to be on the issuer's origin use
+    /// [Client::discover_with_issuer_origin].
     pub async fn discover(
         id: String,
         secret: impl Into<Option<String>>,
@@ -158,6 +162,51 @@ impl<C: CompactJson + Claims> Client<Discovered, C> {
     ///
     /// # Errors
     ///
+    /// Same as [Client::discover], but also requires the authorization, token,
+    /// userinfo, introspection and JWK set endpoints to be on the issuer's
+    /// origin.
+    ///
+    /// [Client::discover] trusts the endpoints the discovery document names on
+    /// any host, as long as the document's issuer matches: that is what the
+    /// large providers need, since Google serves its token endpoint on
+    /// `oauth2.googleapis.com` and Microsoft its userinfo endpoint on
+    /// `graph.microsoft.com`, with an issuer on another host. This method
+    /// refuses such a document, so the client secret only ever goes to the
+    /// issuer's own host and the JWK set that signs id tokens is only ever
+    /// fetched from it. Use it when your provider keeps every endpoint on the
+    /// issuer's origin, to pin the document's endpoints to it.
+    ///
+    /// # Errors
+    ///
+    /// - [Error::Validation] with
+    ///   [Mismatch::EndpointOrigin](crate::error::Mismatch::EndpointOrigin) if
+    ///   an endpoint is not on the issuer's origin
+    /// - the errors of [Client::discover]
+    pub async fn discover_with_issuer_origin(
+        id: String,
+        secret: impl Into<Option<String>>,
+        redirect: impl Into<Option<String>>,
+        issuer: Url,
+    ) -> Result<Self, Error> {
+        Self::discover_with_client_and_security(
+            reqwest::Client::new(),
+            id,
+            secret,
+            redirect,
+            issuer,
+            EndpointSecurity::RequireHttps,
+            EndpointOrigin::RequireIssuerOrigin,
+        )
+        .await
+    }
+
+    /// Constructs a client from an issuer url and client parameters via
+    /// discovery, using the given http client.
+    ///
+    /// See [Client::discover].
+    ///
+    /// # Errors
+    ///
     /// Same as [Client::discover].
     pub async fn discover_with_client(
         http_client: reqwest::Client,
@@ -173,6 +222,7 @@ impl<C: CompactJson + Claims> Client<Discovered, C> {
             redirect,
             issuer,
             EndpointSecurity::RequireHttps,
+            EndpointOrigin::AllowForeign,
         )
         .await
     }
@@ -199,6 +249,7 @@ impl<C: CompactJson + Claims> Client<Discovered, C> {
             redirect,
             issuer,
             EndpointSecurity::AllowInsecure,
+            EndpointOrigin::AllowForeign,
         )
         .await
     }
@@ -210,8 +261,9 @@ impl<C: CompactJson + Claims> Client<Discovered, C> {
         redirect: impl Into<Option<String>>,
         issuer: Url,
         security: EndpointSecurity,
+        origin: EndpointOrigin,
     ) -> Result<Self, Error> {
-        let config = discovered::discover(&http_client, issuer, security).await?;
+        let config = discovered::discover(&http_client, issuer, security, origin).await?;
         let jwks = match security {
             EndpointSecurity::RequireHttps => {
                 discovered::jwks(&http_client, config.jwks_uri.clone()).await?
