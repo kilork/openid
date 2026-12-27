@@ -262,16 +262,16 @@ where
             .check(&url)
             .map_err(ClientError::Insecure)?;
 
-        let json = self
+        let response = self
             .http_client
             .get(url)
             .header(CONTENT_TYPE, "application/json")
-            .header(AUTHORIZATION, format!("Bearer {:}", token))
+            .header(AUTHORIZATION, format!("Bearer {}", token))
             .header(ACCEPT, "application/json")
             .send()
             .await?
-            .json()
-            .await?;
+            .error_for_status()?;
+        let json = crate::http::json(response).await?;
 
         self.json_to_oauth2_result(json)
     }
@@ -281,14 +281,14 @@ where
             .check(&url)
             .map_err(ClientError::Insecure)?;
 
-        let json = self
+        let response = self
             .http_client
             .delete(url)
-            .header(AUTHORIZATION, format!("Bearer {:}", token))
+            .header(AUTHORIZATION, format!("Bearer {}", token))
             .send()
             .await?
-            .json()
-            .await?;
+            .error_for_status()?;
+        let json = crate::http::json(response).await?;
 
         let error: Result<OAuth2Error, _> = serde_json::from_value(json);
 
@@ -314,17 +314,17 @@ where
             .check(&url)
             .map_err(ClientError::Insecure)?;
 
-        let json = self
+        let response = self
             .http_client
             .request(method, url)
             .header(CONTENT_TYPE, "application/json")
-            .header(AUTHORIZATION, format!("Bearer {:}", token))
+            .header(AUTHORIZATION, format!("Bearer {}", token))
             .header(ACCEPT, "application/json")
             .json(&body)
             .send()
             .await?
-            .json()
-            .await?;
+            .error_for_status()?;
+        let json = crate::http::json(response).await?;
 
         self.json_to_oauth2_result(json)
     }
