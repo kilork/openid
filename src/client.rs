@@ -17,8 +17,8 @@ use crate::{
     bearer::TemporalBearerGuard,
     discovered,
     error::{
-        ClientError, Decode, Error, Introspection as ErrorIntrospection, Jose,
-        Userinfo as ErrorUserinfo,
+        ClientError, Decode, Error, Introspection as ErrorIntrospection, Jose, Missing,
+        Userinfo as ErrorUserinfo, Validation,
     },
     pkce::{Pkce, generate_s256_pkce},
     redact::Redacted,
@@ -317,6 +317,20 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
 
     /// Given an auth_code and auth options, request the token, decode, and
     /// validate it.
+    ///
+    /// The ID token is required: the `openid` scope is always requested, and
+    /// the token endpoint must return an `id_token` for an authorization code
+    /// in that flow. A response without one is an error, not a user that was
+    /// not authenticated. Callers that only need the access token use
+    /// [`Client::request_token`].
+    ///
+    /// # Errors
+    ///
+    /// - [Error::ClientError] if the token request fails
+    /// - [Error::Validation] with
+    ///   [Missing::IdToken](crate::error::Missing::IdToken) if the token
+    ///   response has no `id_token`
+    /// - the errors of [`Client::decode_token`] and [`Client::validate_token`]
     pub async fn authenticate(
         &self,
         auth_code: &str,
@@ -325,10 +339,11 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
     ) -> Result<Token<C>, Error> {
         let bearer = self.request_token(auth_code).await.map_err(Error::from)?;
         let mut token: Token<C> = bearer.into();
-        if let Some(id_token) = token.id_token.as_mut() {
-            self.decode_token(id_token)?;
-            self.validate_token(id_token, nonce, max_age)?;
-        }
+        let Some(id_token) = token.id_token.as_mut() else {
+            return Err(Validation::Missing(Missing::IdToken).into());
+        };
+        self.decode_token(id_token)?;
+        self.validate_token(id_token, nonce, max_age)?;
         Ok(token)
     }
 

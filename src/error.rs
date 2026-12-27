@@ -321,6 +321,11 @@ pub enum Missing {
     /// Token missing Audience.
     #[error("Token missing Audience")]
     Audience,
+    /// The token response has no ID token, so there is nothing to authenticate:
+    /// no identity was decoded or validated. Callers that only need the access
+    /// token should use `Client::request_token`.
+    #[error("Token response has no id_token")]
+    IdToken,
     /// Token missing AZP.
     #[error("Token missing AZP")]
     AuthorizedParty,
