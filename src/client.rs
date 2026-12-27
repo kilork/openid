@@ -412,6 +412,7 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
     /// - [Error::Validation]::[Mismatch](crate::error::Validation::Mismatch)::[AuthorizedParty](crate::error::Mismatch::AuthorizedParty) if the azp is not the client_id
     /// - [Error::Validation]::[Expired](crate::error::Validation::Expired)::[Expires](crate::error::Expiry::Expires) if the current time is past the expiration time
     /// - [Error::Validation]::[Expired](crate::error::Validation::Expired)::[MaxAge](crate::error::Expiry::MaxAge) is the token is older than the provided max_age
+    /// - [Error::Validation]::[Expired](crate::error::Validation::Expired)::[NotYetValid](crate::error::Expiry::NotYetValid) if `iat`, or `auth_time` under a `max_age`, lies in the future beyond the clock skew leeway
     /// - [Error::Validation]::[Missing](crate::error::Validation::Missing)::[AuthTime](crate::error::Missing::AuthTime) if a max_age was given and the token has no auth time
     pub fn validate_token<'nonce, 'max_age>(
         &self,

@@ -341,6 +341,11 @@ pub enum Expiry {
     /// Token is too old.
     #[error("Token is too old: {0}")]
     MaxAge(::chrono::Duration),
+    /// A time claim is in the future, beyond the clock skew leeway: the
+    /// authentication (`auth_time`) or issuance (`iat`) time has not happened
+    /// yet. The value is how far ahead of now the claim is.
+    #[error("Token time claim is in the future by: {0}")]
+    NotYetValid(::chrono::Duration),
     /// Token exp is not valid UNIX timestamp.
     #[error("Token exp is not valid UNIX timestamp: {0}")]
     NotUnix(i64),
