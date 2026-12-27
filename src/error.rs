@@ -323,6 +323,23 @@ pub enum Mismatch {
         /// Why it was rejected.
         reason: String,
     },
+    /// The ID token's `at_hash` does not match the access token it was issued
+    /// with, so the two do not belong together.
+    #[error("Access token hash mismatch: expected '{expected}', got '{actual}'")]
+    AccessTokenHash {
+        /// The `at_hash` claim of the ID token.
+        expected: String,
+        /// The hash computed over the access token.
+        actual: String,
+    },
+    /// The ID token's `at_hash` must be validated but its `alg` uses a hash
+    /// this crate does not compute; the token is refused rather than accepted
+    /// unchecked.
+    #[error("at_hash cannot be validated for tokens signed with {algorithm}")]
+    AccessTokenHashUnsupported {
+        /// The ID token's `alg`.
+        algorithm: String,
+    },
     /// Given nonce does not match token nonce.
     #[error("Given nonce does not match token nonce: '{expected}', '{actual}'")]
     Nonce {

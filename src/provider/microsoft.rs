@@ -5,7 +5,9 @@ use crate::{
     Claims, Configurable, IdToken, Provider, Token,
     client::Client,
     error::{Error, Missing, Validation},
-    validation::{validate_token_aud, validate_token_exp, validate_token_nonce},
+    validation::{
+        validate_token_access_token, validate_token_aud, validate_token_exp, validate_token_nonce,
+    },
 };
 
 /// Microsoft OIDC provider, it skips issuer validation.
@@ -61,6 +63,8 @@ pub async fn authenticate<C: CompactJson + Claims, P: Provider + Configurable>(
     };
     client.decode_token(id_token)?;
     validate_token(client, id_token, nonce, max_age)?;
+    let algorithm = id_token.header()?.registered.algorithm;
+    validate_token_access_token(id_token.payload()?, algorithm, &token.bearer.access_token)?;
     Ok(token)
 }
 
