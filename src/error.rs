@@ -250,6 +250,10 @@ pub enum Decode {
     /// Token wants this key id not in the key set.
     #[error("Token wants this key id not in the key set: {0}")]
     MissingKey(String),
+    /// Two keys in the key set carry the same key id, so which one signed a
+    /// token cannot be told.
+    #[error("Key set has more than one key with id: {0}")]
+    DuplicateKey(String),
     /// JWK Set is empty.
     #[error("JWK Set is empty")]
     EmptySet,
