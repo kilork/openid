@@ -73,7 +73,10 @@ jobs:
         repository: kilork/openid-examples
         ref: main
         path: openid-examples
-    - uses: dtolnay/rust-toolchain@1.85.1
+    # Not this crate's MSRV: the example repository declares
+    # `rust-version = "1.88"`, which the `build` job above keeps proving for
+    # the crate on its own toolchain.
+    - uses: dtolnay/rust-toolchain@stable
     - name: Build the example against this checkout
       run: cargo build --example warp
       working-directory: openid-examples
