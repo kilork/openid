@@ -320,11 +320,20 @@ async fn reply_logout(
 async fn reply_authorize(oidc_client: Arc<OpenIDClient>) -> Result<impl warp::Reply, Infallible> {
     let origin_url = env::var("ORIGIN").unwrap_or_else(|_| host(""));
 
-    let auth_url = oidc_client.auth_url(&Options {
+    // The authorization endpoint must use https unless the client opted in to
+    // insecure endpoints; the client above was discovered over https, so an
+    // error here means the provider's configuration changed underneath us.
+    let auth_url = match oidc_client.auth_url(&Options {
         scope: Some("openid email profile".into()),
         state: Some(origin_url),
         ..Default::default()
-    });
+    }) {
+        Ok(auth_url) => auth_url,
+        Err(err) => {
+            error!("authorize: {err}");
+            return response_unauthorized();
+        }
+    };
 
     info!("authorize: {auth_url}");
 

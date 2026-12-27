@@ -246,21 +246,41 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
     /// are... optional. Use them as needed. Keep the Options struct around
     /// for authentication, or at least the `nonce` and `max_age` parameter - we
     /// need to verify they stay the same and validate if you used them.
-    pub fn auth_url(&self, options: &Options) -> Url {
+    ///
+    /// The authorization endpoint must use https, like every other provider
+    /// endpoint: the url carries `client_id`, `state`, `nonce` and the PKCE
+    /// challenge to the browser, and the authorization code and `state` come
+    /// back the same way. A development provider on plain http has to opt in
+    /// with [Client::allow_insecure_endpoints].
+    ///
+    /// # Errors
+    ///
+    /// - [Error::Insecure] if the authorization endpoint is not https and the
+    ///   client allows only https endpoints
+    pub fn auth_url(&self, options: &Options) -> Result<Url, Error> {
         self.auth_url_internal(options, self.pkce.as_ref())
     }
 
     /// This is similar to auth_url but generates a new PKCE with every call,
     /// returning it to the caller along with the URL. Note that calling
     /// this method ignores disable_pkce().
-    pub fn auth_url_with_new_pkce(&self, options: &Options) -> (Url, Pkce) {
+    ///
+    /// Use this rather than [Client::auth_url] when one client serves several
+    /// logins: [Client::auth_url] reuses the client's PKCE verifier for every
+    /// call, so the same verifier redeems every authorization request.
+    ///
+    /// # Errors
+    ///
+    /// - [Error::Insecure] if the authorization endpoint is not https and the
+    ///   client allows only https endpoints
+    pub fn auth_url_with_new_pkce(&self, options: &Options) -> Result<(Url, Pkce), Error> {
         let pkce = generate_s256_pkce();
-        (self.auth_url_internal(options, Some(&pkce)), pkce)
+        Ok((self.auth_url_internal(options, Some(&pkce))?, pkce))
     }
 
     /// Extracts the main logic of url creation which is called from different
     /// public methods
-    fn auth_url_internal(&self, options: &Options, pkce: Option<&Pkce>) -> Url {
+    fn auth_url_internal(&self, options: &Options, pkce: Option<&Pkce>) -> Result<Url, Error> {
         let scope = match options.scope.as_deref() {
             Some(scope) => {
                 if !scope.contains("openid") {
@@ -273,7 +293,7 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
             None => Cow::Borrowed("openid"),
         };
 
-        let mut url = self.auth_uri_internal(&*scope, options.state.as_deref(), pkce);
+        let mut url = self.auth_uri_internal(&*scope, options.state.as_deref(), pkce)?;
         {
             let mut query = url.query_pairs_mut();
             if let Some(ref nonce) = options.nonce {
@@ -312,7 +332,7 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
                 query.append_pair("response_mode", response_mode.as_str());
             }
         }
-        url
+        Ok(url)
     }
 
     /// Given an auth_code and auth options, request the token, decode, and
@@ -725,6 +745,11 @@ where
     ///
     /// See [RFC 6749, section 3.1](http://tools.ietf.org/html/rfc6749#section-3.1).
     ///
+    /// # Errors
+    ///
+    /// - [Error::Insecure] if the authorization endpoint is not https and the
+    ///   client allows only https endpoints
+    ///
     /// # Examples
     ///
     /// ```
@@ -742,13 +767,14 @@ where
     /// let auth_uri = client.auth_uri(
     ///     Some("https://www.googleapis.com/auth/userinfo.email"),
     ///     None,
-    /// );
+    /// )?;
+    /// # Ok::<(), openid::error::Error>(())
     /// ```
     pub fn auth_uri<'scope, 'state>(
         &self,
         scope: impl Into<Option<&'scope str>>,
         state: impl Into<Option<&'state str>>,
-    ) -> Url {
+    ) -> Result<Url, Error> {
         self.auth_uri_internal(scope, state, self.pkce.as_ref())
     }
 
@@ -759,8 +785,12 @@ where
         scope: impl Into<Option<&'scope str>>,
         state: impl Into<Option<&'state str>>,
         pkce: Option<&Pkce>,
-    ) -> Url {
-        let mut uri = self.provider.auth_uri().clone();
+    ) -> Result<Url, Error> {
+        let mut uri = self
+            .endpoint_security
+            .check(self.provider.auth_uri())
+            .map_err(Error::Insecure)?
+            .clone();
 
         {
             let mut query = uri.query_pairs_mut();
@@ -784,7 +814,7 @@ where
             }
         }
 
-        uri
+        Ok(uri)
     }
 
     /// Requests an access token using an authorization code with code verifier
@@ -1327,8 +1357,12 @@ mod tests {
     }
     impl Test {
         fn new() -> Self {
+            Self::with_auth_uri("https://example.com/oauth2/auth")
+        }
+
+        fn with_auth_uri(auth_uri: &str) -> Self {
             Test {
-                auth_uri: Url::parse("http://example.com/oauth2/auth").unwrap(),
+                auth_uri: Url::parse(auth_uri).unwrap(),
                 token_uri: Url::parse("http://example.com/oauth2/token").unwrap(),
             }
         }
@@ -1405,8 +1439,8 @@ mod tests {
         );
         client.pkce = test_pkce();
         assert_eq!(
-            "http://example.com/oauth2/auth?response_type=code&client_id=foo&code_challenge=code_challenge&code_challenge_method=S256",
-            client.auth_uri(None, None).as_str()
+            "https://example.com/oauth2/auth?response_type=code&client_id=foo&code_challenge=code_challenge&code_challenge_method=S256",
+            client.auth_uri(None, None).unwrap().as_str()
         );
     }
 
@@ -1423,8 +1457,8 @@ mod tests {
         );
         client.pkce = test_pkce();
         assert_eq!(
-            "http://example.com/oauth2/auth?response_type=code&client_id=foo&redirect_uri=http%3A%2F%2Fexample.com%2Foauth2%2Fcallback&code_challenge=code_challenge&code_challenge_method=S256",
-            client.auth_uri(None, None).as_str()
+            "https://example.com/oauth2/auth?response_type=code&client_id=foo&redirect_uri=http%3A%2F%2Fexample.com%2Foauth2%2Fcallback&code_challenge=code_challenge&code_challenge_method=S256",
+            client.auth_uri(None, None).unwrap().as_str()
         );
     }
 
@@ -1441,8 +1475,8 @@ mod tests {
         );
         client.pkce = test_pkce();
         assert_eq!(
-            "http://example.com/oauth2/auth?response_type=code&client_id=foo&code_challenge=code_challenge&code_challenge_method=S256&scope=baz",
-            client.auth_uri(Some("baz"), None).as_str()
+            "https://example.com/oauth2/auth?response_type=code&client_id=foo&code_challenge=code_challenge&code_challenge_method=S256&scope=baz",
+            client.auth_uri(Some("baz"), None).unwrap().as_str()
         );
     }
 
@@ -1459,8 +1493,8 @@ mod tests {
         );
         client.pkce = test_pkce();
         assert_eq!(
-            "http://example.com/oauth2/auth?response_type=code&client_id=foo&code_challenge=code_challenge&code_challenge_method=S256&state=baz",
-            client.auth_uri(None, Some("baz")).as_str()
+            "https://example.com/oauth2/auth?response_type=code&client_id=foo&code_challenge=code_challenge&code_challenge_method=S256&state=baz",
+            client.auth_uri(None, Some("baz")).unwrap().as_str()
         );
     }
 
@@ -1475,10 +1509,10 @@ mod tests {
             http_client,
             None,
         );
-        let url = client.auth_url(&Options::default());
+        let url = client.auth_url(&Options::default()).unwrap();
         let url_str = url.as_str();
         assert!(
-            url_str.starts_with("http://example.com/oauth2/auth?response_type=code&client_id=foo")
+            url_str.starts_with("https://example.com/oauth2/auth?response_type=code&client_id=foo")
         );
         assert!(url_str.contains("code_challenge_method=S256"));
     }
@@ -1495,11 +1529,12 @@ mod tests {
             None,
         );
         client.disable_pkce();
-        let url = client.auth_url(&Options::default());
+        let url = client.auth_url(&Options::default()).unwrap();
         let url_str = url.as_str();
         assert!(
-            url_str
-                .eq("http://example.com/oauth2/auth?response_type=code&client_id=foo&scope=openid")
+            url_str.eq(
+                "https://example.com/oauth2/auth?response_type=code&client_id=foo&scope=openid"
+            )
         );
     }
 
@@ -1515,12 +1550,52 @@ mod tests {
             None,
         );
         client.disable_pkce();
-        let (url, pkce) = client.auth_url_with_new_pkce(&Options::default());
+        let (url, pkce) = client.auth_url_with_new_pkce(&Options::default()).unwrap();
         let url_str = url.as_str();
         assert!(
-            url_str.starts_with("http://example.com/oauth2/auth?response_type=code&client_id=foo")
+            url_str.starts_with("https://example.com/oauth2/auth?response_type=code&client_id=foo")
         );
         assert!(url_str.contains(&format!("code_challenge={}", pkce.code_challenge())));
+    }
+
+    /// The authorization endpoint carries `state`, `nonce` and the PKCE
+    /// challenge to the browser, so it must use https like every other
+    /// provider endpoint (#126).
+    #[test]
+    fn auth_url_refuses_an_http_authorization_endpoint() {
+        let client: Client<_> = Client::new(
+            Test::with_auth_uri("http://example.com/oauth2/auth"),
+            String::from("foo"),
+            None::<String>,
+            None::<String>,
+            reqwest::Client::new(),
+            None,
+        );
+        let err = client.auth_url(&Options::default()).unwrap_err();
+        assert!(
+            matches!(&err, Error::Insecure(url) if url.as_str() == "http://example.com/oauth2/auth"),
+            "unexpected error: {err}"
+        );
+        assert!(client.auth_uri(None, None).is_err());
+        assert!(client.auth_url_with_new_pkce(&Options::default()).is_err());
+    }
+
+    #[test]
+    fn auth_url_accepts_an_http_authorization_endpoint_when_insecure_is_allowed() {
+        let mut client: Client<_> = Client::new(
+            Test::with_auth_uri("http://example.com/oauth2/auth"),
+            String::from("foo"),
+            None::<String>,
+            None::<String>,
+            reqwest::Client::new(),
+            None,
+        );
+        client.allow_insecure_endpoints();
+        client.disable_pkce();
+        assert_eq!(
+            client.auth_url(&Options::default()).unwrap().as_str(),
+            "http://example.com/oauth2/auth?response_type=code&client_id=foo&scope=openid"
+        );
     }
 
     #[test]
