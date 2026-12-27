@@ -25,7 +25,8 @@ use crate::{
     security::{EndpointOrigin, EndpointSecurity},
     standard_claims_subject::StandardClaimsSubject,
     validation::{
-        validate_token_aud, validate_token_exp, validate_token_issuer, validate_token_nonce,
+        validate_token_access_token, validate_token_aud, validate_token_exp, validate_token_issuer,
+        validate_token_nonce,
     },
 };
 
@@ -402,7 +403,9 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
     /// - [Error::Validation] with
     ///   [Missing::IdToken](crate::error::Missing::IdToken) if the token
     ///   response has no `id_token`
-    /// - the errors of [`Client::decode_token`] and [`Client::validate_token`]
+    /// - the errors of [`Client::decode_token`] and
+    ///   [`Client::validate_token_for_access_token`], which validates the
+    ///   token's `at_hash` against the access token issued with it
     pub async fn authenticate(
         &self,
         auth_code: &str,
@@ -415,7 +418,7 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
             return Err(Validation::Missing(Missing::IdToken).into());
         };
         self.decode_token(id_token)?;
-        self.validate_token(id_token, nonce, max_age)?;
+        self.validate_token_for_access_token(id_token, &token.bearer.access_token, nonce, max_age)?;
         Ok(token)
     }
 
@@ -519,6 +522,38 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
         validate_token_exp(claims, max_age)?;
 
         Ok(())
+    }
+
+    /// Validates a decoded token as [Client::validate_token] does, and
+    /// additionally that it was issued together with `access_token`.
+    ///
+    /// OpenID Connect Core 1.0 section 3.1.3.6 requires the `at_hash` claim of
+    /// the ID token to be validated against the access token whenever the
+    /// token carries one; [Client::validate_token] cannot do so because it
+    /// does not receive the access token. [Client::authenticate] uses this
+    /// method. Use it when you validate a token yourself and have the access
+    /// token it was issued with.
+    ///
+    /// # Errors
+    ///
+    /// - the errors of [Client::validate_token]
+    /// - [Error::Validation] with
+    ///   [Mismatch::AccessTokenHash](crate::error::Mismatch::AccessTokenHash)
+    ///   if the token has an `at_hash` that does not match the access token
+    /// - [Error::Validation] with
+    ///   [Mismatch::AccessTokenHashUnsupported](crate::error::Mismatch::AccessTokenHashUnsupported)
+    ///   if the token has an `at_hash` and is signed with an `alg` whose hash
+    ///   is not SHA-256; such a token is refused, not accepted unchecked
+    pub fn validate_token_for_access_token<'nonce, 'max_age>(
+        &self,
+        token: &IdToken<C>,
+        access_token: &str,
+        nonce: impl Into<Option<&'nonce str>>,
+        max_age: impl Into<Option<&'max_age Duration>>,
+    ) -> Result<(), Error> {
+        self.validate_token(token, nonce, max_age)?;
+        let algorithm = token.header()?.registered.algorithm;
+        validate_token_access_token(token.payload()?, algorithm, access_token)
     }
 
     /// Get a userinfo json document for a given token at the provider's
