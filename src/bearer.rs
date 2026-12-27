@@ -135,8 +135,9 @@ impl From<Bearer> for TemporalBearerGuard {
     }
 }
 
-// Clamp a hostile `expires_in` to a sane maximum so the sum with
-// `Utc::now()` cannot overflow, see #94.
+// Clamp a hostile `expires_in` to a sane maximum: the expiry is computed as
+// `Utc::now() + expires_in`, and an unbounded value from the provider would
+// overflow that sum.
 const MAX_EXPIRES_IN: u64 = 100 * 365 * 24 * 60 * 60;
 
 #[cfg(test)]

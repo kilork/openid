@@ -424,7 +424,8 @@ mod test {
                 "https://example.com/oidc",
                 "https://example.com/oidc/.well-known/openid-configuration",
             ),
-            // A terminating slash must be removed, not doubled: see issue #105.
+            // A terminating slash must be removed, not doubled: joining the
+            // issuer with a path segment must not yield `oidc//.well-known`.
             (
                 "https://example.com/oidc/",
                 "https://example.com/oidc/.well-known/openid-configuration",

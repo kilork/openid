@@ -288,7 +288,8 @@ mod test {
                 "https://example.com/auth/realms/test",
                 "https://example.com/auth/realms/test/.well-known/uma2-configuration",
             ),
-            // A terminating slash must be removed, not doubled: see issue #106.
+            // A terminating slash must be removed, not doubled: joining the
+            // issuer with a path segment must not yield `test//.well-known`.
             (
                 "https://example.com/auth/realms/test/",
                 "https://example.com/auth/realms/test/.well-known/uma2-configuration",

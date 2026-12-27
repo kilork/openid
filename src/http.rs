@@ -4,8 +4,8 @@ use crate::error::ClientError;
 
 /// Maximum accepted response body size for provider documents and payloads.
 ///
-/// See issue [#95](https://github.com/kilork/openid/issues/95): provider
-/// responses are untrusted, unbounded reads should not cause memory pressure.
+/// Provider responses are untrusted: an unbounded read of one would let a
+/// hostile or compromised provider exhaust the client's memory.
 pub(crate) const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
 
 /// Reads a response body and deserializes JSON, enforcing a size limit.

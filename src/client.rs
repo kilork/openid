@@ -71,9 +71,9 @@ pub struct Client<P = Discovered, C: CompactJson + Claims = StandardClaims> {
     marker: PhantomData<C>,
 }
 
-/// The client secret is redacted: see issue
-/// [#104](https://github.com/kilork/openid/issues/104). The PKCE code verifier
-/// is redacted by [Pkce] itself.
+/// The client secret is left out of the output, so that a client logged at
+/// debug level does not publish it. The PKCE code verifier is redacted by
+/// [Pkce] itself.
 impl<P: fmt::Debug, C: CompactJson + Claims> fmt::Debug for Client<P, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Client")
@@ -1490,7 +1490,7 @@ mod tests {
     }
 
     /// A JWK Set is public, so a symmetric key published in it is no secret:
-    /// a token signed with it must not verify (#130).
+    /// a token signed with it must not verify.
     #[test]
     fn decode_token_refuses_a_symmetric_key_in_the_jwks() {
         let jwks: JWKSet<Empty> = serde_json::from_str(
@@ -1673,7 +1673,7 @@ mod tests {
 
     /// The authorization endpoint carries `state`, `nonce` and the PKCE
     /// challenge to the browser, so it must use https like every other
-    /// provider endpoint (#126).
+    /// provider endpoint.
     #[test]
     fn auth_url_refuses_an_http_authorization_endpoint() {
         let client: Client<_> = Client::new(
@@ -1736,7 +1736,7 @@ mod tests {
     }
 
     /// One key, token names a different `kid`: refused, not silently verified
-    /// against the only key there (#128).
+    /// against the only key there.
     #[test]
     fn select_key_refuses_a_kid_the_single_key_set_does_not_publish() {
         let jwks: JWKSet<Empty> =
