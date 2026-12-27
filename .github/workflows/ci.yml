@@ -54,14 +54,20 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
+    # Two checkouts side by side, under the workspace directory: this crate
+    # in `openid`, and the example repository in `openid-examples`. The
+    # example repository patches its `openid` dependency to `../openid`, so
+    # the two names and their being siblings are what make it build against
+    # this checkout.
+    #
     # The README example is generated from openid-examples/examples/warp.rs
     # at release time, and release.sh builds that repository against this
-    # crate before publishing. Build it here on every change, against the
-    # crate as it is in this checkout, so that an API change which breaks the
-    # example fails the pull request instead of the release. The example
-    # repository patches the dependency to `../openid`, the sibling path used
-    # below.
+    # crate before publishing. Build it here on every change, so that an API
+    # change which breaks the example fails the pull request instead of the
+    # release.
+    - uses: actions/checkout@v4
+      with:
+        path: openid
     - uses: actions/checkout@v4
       with:
         repository: kilork/openid-examples
