@@ -98,7 +98,7 @@ pub async fn discover(
 
     if has_path_component(&issuer) {
         let rfc8414 = rfc8414_url(&issuer, &WELL_KNOWN)?;
-        match config_at(client, rfc8414, &issuer, origin).await {
+        match config_at(client, rfc8414, &issuer, security, origin).await {
             Ok(config) => return Ok(config),
             // Only an unavailable document makes the OpenID Connect location
             // worth trying; a mismatch or a broken response must not.
@@ -108,7 +108,7 @@ pub async fn discover(
     }
 
     let well_known = well_known_url(&issuer, &WELL_KNOWN)?;
-    config_at(client, well_known, &issuer, origin).await
+    config_at(client, well_known, &issuer, security, origin).await
 }
 
 /// Whether a failed fetch of the RFC 8414 metadata location should fall back to
@@ -127,11 +127,12 @@ async fn config_at(
     client: &Client,
     url: Url,
     issuer: &Url,
+    security: EndpointSecurity,
     origin: EndpointOrigin,
 ) -> Result<Config, Error> {
     let resp = client.get(url).send().await?.error_for_status()?;
     let config: Config = crate::http::json(resp).await.map_err(Error::from)?;
-    validate_discovered_issuer(issuer, &config.issuer)?;
+    validate_discovered_issuer(issuer, &config.issuer, security)?;
     validate_discovered_endpoints(issuer, &config, origin)?;
     Ok(config)
 }
@@ -211,7 +212,22 @@ pub(crate) fn well_known_url(issuer: &Url, suffix: &[&str]) -> Result<Url, Error
 ///
 /// - [Error::Validation] if the discovered issuer mismatches the requested
 ///   issuer
-pub fn validate_discovered_issuer(requested: &Url, discovered: &Url) -> Result<(), Error> {
+/// - [Error::Validation] with
+///   [Mismatch::InvalidIssuer](crate::error::Mismatch::InvalidIssuer) if the
+///   issuer has a query or a fragment, or is not https and `security` requires
+///   https
+pub fn validate_discovered_issuer(
+    requested: &Url,
+    discovered: &Url,
+    security: EndpointSecurity,
+) -> Result<(), Error> {
+    if let Err(reason) = issuer_is_valid(discovered, security) {
+        return Err(Validation::Mismatch(Mismatch::InvalidIssuer {
+            issuer: discovered.to_string(),
+            reason: reason.to_string(),
+        })
+        .into());
+    }
     if requested == discovered {
         Ok(())
     } else {
@@ -221,6 +237,23 @@ pub fn validate_discovered_issuer(requested: &Url, discovered: &Url) -> Result<(
         })
         .into())
     }
+}
+
+/// An issuer identifier is "a URL using the `https` scheme with no query or
+/// fragment components" (OpenID Connect Discovery 1.0, section 2); the https
+/// requirement is relaxed by `EndpointSecurity::AllowInsecure`, for
+/// development providers.
+fn issuer_is_valid(issuer: &Url, security: EndpointSecurity) -> Result<(), &'static str> {
+    if issuer.query().is_some() {
+        return Err("an issuer must not have a query");
+    }
+    if issuer.fragment().is_some() {
+        return Err("an issuer must not have a fragment");
+    }
+    if security.check(issuer).is_err() {
+        return Err("an issuer must use https");
+    }
+    Ok(())
 }
 
 /// Validates that the endpoints the client sends credentials to or takes its
@@ -512,23 +545,92 @@ mod test {
     #[test]
     fn validate_discovered_issuer_pins_issuer() {
         let requested = url("https://example.com/common/v2.0");
-        assert!(validate_discovered_issuer(&requested, &requested).is_ok());
+        assert!(
+            validate_discovered_issuer(&requested, &requested, EndpointSecurity::RequireHttps)
+                .is_ok()
+        );
 
         assert!(
-            validate_discovered_issuer(&requested, &url("https://attacker.example/common/v2.0"))
-                .is_err()
+            validate_discovered_issuer(
+                &requested,
+                &url("https://attacker.example/common/v2.0"),
+                EndpointSecurity::RequireHttps
+            )
+            .is_err()
         );
         assert!(
-            validate_discovered_issuer(&requested, &url("https://example.com/common/v2.0/extra"))
-                .is_err()
+            validate_discovered_issuer(
+                &requested,
+                &url("https://example.com/common/v2.0/extra"),
+                EndpointSecurity::RequireHttps
+            )
+            .is_err()
         );
         assert!(
-            validate_discovered_issuer(&requested, &url("https://example.com/other/v2.0")).is_err()
+            validate_discovered_issuer(
+                &requested,
+                &url("https://example.com/other/v2.0"),
+                EndpointSecurity::RequireHttps
+            )
+            .is_err()
         );
-        let mismatch =
-            validate_discovered_issuer(&requested, &url("http://example.com/common/v2.0"))
-                .unwrap_err();
-        assert!(mismatch.to_string().contains("issuer"));
+        // An http issuer is not a mismatch but an invalid issuer, whichever
+        // host it names.
+        let invalid = validate_discovered_issuer(
+            &url("http://example.com/common/v2.0"),
+            &url("http://example.com/common/v2.0"),
+            EndpointSecurity::RequireHttps,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            &invalid,
+            Error::Validation(Validation::Mismatch(Mismatch::InvalidIssuer { reason, .. }))
+                if reason.contains("https")
+        ));
+    }
+
+    #[test]
+    fn issuer_with_query_or_fragment_is_invalid() {
+        let requested = url("https://example.com");
+        for (issuer, forbidden) in [
+            ("https://example.com/?client_id=1", "query"),
+            ("https://example.com/#token", "fragment"),
+        ] {
+            // Even when it equals the requested issuer exactly.
+            let err = validate_discovered_issuer(
+                &url(issuer),
+                &url(issuer),
+                EndpointSecurity::RequireHttps,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    Error::Validation(Validation::Mismatch(Mismatch::InvalidIssuer { issuer: found, reason }))
+                        if found == issuer && reason.contains(forbidden)
+                ),
+                "unexpected error {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn issuer_may_be_http_only_when_insecure_is_allowed() {
+        let issuer = url("http://localhost:8080/realms/test");
+        assert!(
+            validate_discovered_issuer(&issuer, &issuer, EndpointSecurity::AllowInsecure).is_ok()
+        );
+        assert!(
+            validate_discovered_issuer(&issuer, &issuer, EndpointSecurity::RequireHttps).is_err()
+        );
+        // The query and fragment rules do not depend on the scheme.
+        for issuer in ["http://localhost:8080/?x=1", "http://localhost:8080/#f"] {
+            let issuer = url(issuer);
+            assert!(
+                validate_discovered_issuer(&issuer, &issuer, EndpointSecurity::AllowInsecure)
+                    .is_err()
+            );
+        }
     }
 
     /// A discovery document with every endpoint on the issuer's origin and
