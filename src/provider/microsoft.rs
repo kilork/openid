@@ -4,7 +4,7 @@ use chrono::Duration;
 use crate::{
     Claims, Configurable, IdToken, Provider, Token,
     client::Client,
-    error::Error,
+    error::{Error, Missing, Validation},
     validation::{validate_token_aud, validate_token_exp, validate_token_nonce},
 };
 
@@ -39,6 +39,15 @@ use crate::{
 /// the generic token validation applies. If you stay multi-tenant, pinning the
 /// tenant is your job - validate the `tid` claim of the ID token against the
 /// tenants you expect.
+///
+/// # Errors
+///
+/// - [Error::Validation] with
+///   [Missing::IdToken](crate::error::Missing::IdToken) if the token response
+///   has no `id_token`, as in
+///   [`Client::authenticate`](crate::Client::authenticate)
+/// - the errors of [`Client::decode_token`](crate::Client::decode_token) and
+///   [`validate_token`]
 pub async fn authenticate<C: CompactJson + Claims, P: Provider + Configurable>(
     client: &Client<P, C>,
     auth_code: &str,
@@ -47,10 +56,11 @@ pub async fn authenticate<C: CompactJson + Claims, P: Provider + Configurable>(
 ) -> Result<Token<C>, Error> {
     let bearer = client.request_token(auth_code).await.map_err(Error::from)?;
     let mut token: Token<C> = bearer.into();
-    if let Some(id_token) = token.id_token.as_mut() {
-        client.decode_token(id_token)?;
-        validate_token(client, id_token, nonce, max_age)?;
-    }
+    let Some(id_token) = token.id_token.as_mut() else {
+        return Err(Validation::Missing(Missing::IdToken).into());
+    };
+    client.decode_token(id_token)?;
+    validate_token(client, id_token, nonce, max_age)?;
     Ok(token)
 }
 
