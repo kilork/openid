@@ -1,0 +1,54 @@
+# Dependency policy for `cargo deny`, run by CI (`.github/workflows/ci.yml`).
+#
+# Vulnerabilities and yanked crates fail the build. Unmaintained crates fail
+# too, except for the ones listed below: each is transitive, has no fixed
+# version to move to, and is pinned here with the path that pulls it in so the
+# entry can be dropped as soon as that dependency changes.
+#
+# The ignore list is kept exact against a fresh resolve (what CI runs): an
+# entry whose advisory no longer matches is a warning, which means the crate
+# is gone and the entry should be deleted.
+
+[advisories]
+version = 2
+yanked = "deny"
+
+ignore = [
+    # `chrono` 0.4 is unmaintained; pulled in by `biscuit` 0.7 (and by this
+    # crate directly for `Duration`/`DateTime`). No successor release of
+    # biscuit exists. Re-check on a biscuit upgrade.
+    "RUSTSEC-2026-0543",
+
+    # `proc-macro-error2` is unmaintained; pulled in by `validator_derive`.
+    # Re-check on a validator upgrade.
+    "RUSTSEC-2026-0173",
+]
+
+# Vulnerabilities, unmaintained and unsound crates fail the build by default;
+# the `ignore` list above is the only relaxation.
+
+[licenses]
+version = 2
+# Exactly the license expressions present in the dependency tree with all
+# features enabled (`cargo metadata --all-features`), all permissive. A new
+# dependency under a different license fails `cargo deny check licenses` and
+# has to be reviewed here.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    # `webpki-root-certs`: the license of Mozilla's bundled root certificate
+    # data, reached only through the `rustls` feature.
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+# Same crate from two sources, or a renamed crate, is almost always a mistake.
+multiple-versions = "warn"
