@@ -27,7 +27,9 @@ http2 = ["reqwest/http2"]
 features = ["all"]
 
 [dependencies]
-serde_json = { version = "1", default-features = false }
+# Minimum 1.0.157: fixes RUSTSEC-2026-0649, -0650 (stack overflow on deeply
+# nested untrusted JSON) and -0659. Every provider response is parsed with it.
+serde_json = { version = "1.0.157", default-features = false }
 base64 = "0.22"
 biscuit = "0.7"
 thiserror = "2"
@@ -37,7 +39,9 @@ getrandom = { version = "0.4.1", default-features = false, features = ["std"] }
 hmac-sha256 = "1.1.13"
 
 [dependencies.url]
-version = "2"
+# Minimum 2.5.9: fixes RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on
+# nested `blob:` urls). Issuer and endpoint urls come from providers.
+version = "2.5.9"
 default-features = false
 features = ["serde"]
 
