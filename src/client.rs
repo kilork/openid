@@ -295,10 +295,23 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
         self.provider.config()
     }
 
-    /// Constructs the auth_url to redirect a client to the provider. Options
-    /// are... optional. Use them as needed. Keep the Options struct around
-    /// for authentication, or at least the `nonce` and `max_age` parameter - we
-    /// need to verify they stay the same and validate if you used them.
+    /// Constructs the auth_url to redirect a client to the provider, for a
+    /// client that serves a single login. Options are... optional. Use them
+    /// as needed. Keep the Options struct around for authentication, or at
+    /// least the `nonce` and `max_age` parameter - we need to verify they stay
+    /// the same and validate if you used them.
+    ///
+    /// # Single login only
+    ///
+    /// The url carries the PKCE challenge of the verifier this client was
+    /// created with, and the same verifier is sent again by
+    /// [Client::request_token] and [Client::authenticate] to redeem every
+    /// authorization code. RFC 7636 section 4.1 and RFC 9700 section 2.1.1
+    /// make the verifier per-transaction: with one verifier for the lifetime
+    /// of a shared client, every login it serves is redeemed by the same
+    /// secret, so a verifier observed or leaked once compromises every login,
+    /// past and future. Use [Client::auth_url_with_new_pkce] whenever one
+    /// client serves more than one login.
     ///
     /// The authorization endpoint must use https, like every other provider
     /// endpoint: the url carries `client_id`, `state`, `nonce` and the PKCE
@@ -314,13 +327,22 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
         self.auth_url_internal(options, self.pkce.as_ref())
     }
 
-    /// This is similar to auth_url but generates a new PKCE with every call,
-    /// returning it to the caller along with the URL. Note that calling
-    /// this method ignores disable_pkce().
+    /// Constructs the auth_url to redirect a client to the provider with a
+    /// fresh PKCE verifier, which is returned with the url for the caller to
+    /// keep until the authorization code arrives. Options are as for
+    /// [Client::auth_url]. Note that calling this method ignores
+    /// [Client::disable_pkce].
     ///
-    /// Use this rather than [Client::auth_url] when one client serves several
-    /// logins: [Client::auth_url] reuses the client's PKCE verifier for every
-    /// call, so the same verifier redeems every authorization request.
+    /// Use this rather than [Client::auth_url] whenever one client serves more
+    /// than one login: [Client::auth_url] reuses one verifier for every call,
+    /// so the same secret redeems every authorization request, whereas here
+    /// each login gets its own.
+    ///
+    /// The returned [Pkce] must be stored with the login it starts, keyed by
+    /// the `state` or the session, and its verifier passed to
+    /// [Client::request_token_pkce] to redeem that login's code;
+    /// [Client::request_token] and [Client::authenticate] would send the
+    /// client's own verifier instead and the provider would reject the code.
     ///
     /// # Errors
     ///
@@ -1057,7 +1079,11 @@ where
         self.pkce = None;
     }
 
-    /// Refresh PKCE of this [`Client<P, C>`].
+    /// Replaces this client's PKCE verifier, so that the next
+    /// [Client::auth_url] carries a new challenge. For a client that serves
+    /// one login at a time and can be mutated between them; a client shared
+    /// across logins needs [Client::auth_url_with_new_pkce] instead, which
+    /// does not depend on the client being mutable.
     pub fn refresh_pkce(&mut self) {
         self.pkce = Some(generate_s256_pkce());
     }
