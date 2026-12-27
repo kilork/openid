@@ -337,9 +337,11 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
     /// # Errors
     ///
     /// - [Decode::MissingJwks] if no JWK set is configured for this client
-    /// - [Decode::MissingKid] if the keyset has multiple keys but the key id on
-    ///   the token is missing
-    /// - [Decode::MissingKey] if the given key id is not in the key set
+    /// - [Decode::MissingKid] if the token has no key id and the key set has
+    ///   more than one key
+    /// - [Decode::MissingKey] if the key id on the token is not in the key set,
+    ///   whatever the size of the key set
+    /// - [Decode::DuplicateKey] if the key set publishes one key id twice
     /// - [Decode::EmptySet] if the keyset is empty
     /// - [Jose::WrongKeyType] if the alg of the key and the alg in the token
     ///   header mismatch
@@ -360,15 +362,7 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
         };
 
         let header = token.unverified_header()?;
-        // If there is more than one key, the token MUST have a key id
-        let key = if jwks.keys.len() > 1 {
-            let token_kid = header.registered.key_id.ok_or(Decode::MissingKid)?;
-            jwks.find(&token_kid).ok_or(Decode::MissingKey(token_kid))?
-        } else {
-            // TODO We would want to verify the keyset is >1 in the constructor
-            // rather than every decode call, but we can't return an error in new().
-            jwks.keys.first().ok_or(Decode::EmptySet)?
-        };
+        let key = select_key(jwks, header.registered.key_id.as_deref())?;
 
         if let Some(alg) = key.common.algorithm.as_ref() {
             if let jwa::Algorithm::Signature(sig) = *alg {
@@ -1037,6 +1031,53 @@ fn introspection_endpoint(config: &Config, security: EndpointSecurity) -> Result
     Ok(url)
 }
 
+/// Selects the key a token must be verified against, following the `kid` in
+/// the token header.
+///
+/// A `kid` on the token is authoritative whatever the size of the key set: a
+/// token naming a key the set does not publish is refused with
+/// [Decode::MissingKey] rather than silently verified against the one key that
+/// happens to be there. That keeps the failure after a key rotation honest (a
+/// stale token is reported as `MissingKey`, not as a signature error) and
+/// makes the single-key case unable to accept a token minted under a key the
+/// provider no longer publishes.
+///
+/// Only a token without a `kid` falls back to the single key, and only when
+/// the set has exactly one: with several keys the `kid` is required.
+///
+/// # Errors
+///
+/// - [Decode::EmptySet] if the key set has no keys
+/// - [Decode::DuplicateKey] if the key set publishes one `kid` twice
+/// - [Decode::MissingKid] if the token has no `kid` and the set has several
+///   keys
+/// - [Decode::MissingKey] if the token's `kid` is not in the key set
+fn select_key<'jwks, T>(
+    jwks: &'jwks JWKSet<T>,
+    kid: Option<&str>,
+) -> Result<&'jwks biscuit::jwk::JWK<T>, Decode> {
+    let first = jwks.keys.first().ok_or(Decode::EmptySet)?;
+
+    let Some(kid) = kid else {
+        return match jwks.keys.len() {
+            1 => Ok(first),
+            _ => Err(Decode::MissingKid),
+        };
+    };
+
+    let mut matches = jwks
+        .keys
+        .iter()
+        .filter(|key| key.common.key_id.as_deref() == Some(kid));
+    let key = matches
+        .next()
+        .ok_or_else(|| Decode::MissingKey(kid.to_owned()))?;
+    if matches.next().is_some() {
+        return Err(Decode::DuplicateKey(kid.to_owned()));
+    }
+    Ok(key)
+}
+
 /// Carries over values the authorization server omitted from a refresh
 /// response, so the refreshed token stays usable. See [`Client::refresh_token`]
 /// for the specification references.
@@ -1054,7 +1095,9 @@ mod tests {
     use biscuit::jwk::JWKSet;
     use url::Url;
 
-    use super::{Client, carry_over_missing, introspection_endpoint, userinfo_endpoint};
+    use super::{
+        Client, carry_over_missing, introspection_endpoint, select_key, userinfo_endpoint,
+    };
     use crate::{
         Bearer, Config, Empty, IdToken, StandardClaims,
         configurable::Configurable,
@@ -1486,5 +1529,55 @@ mod tests {
         carry_over_missing(&mut refreshed, &previous);
         assert_eq!(refreshed.refresh_token.as_deref(), Some("r2"));
         assert_eq!(refreshed.id_token.as_deref(), Some("id2"));
+    }
+
+    /// One key, token names a different `kid`: refused, not silently verified
+    /// against the only key there (#128).
+    #[test]
+    fn select_key_refuses_a_kid_the_single_key_set_does_not_publish() {
+        let jwks: JWKSet<Empty> =
+            serde_json::from_str(r#"{"keys":[{"kty":"RSA","kid":"new","n":"AAAB","e":"AQAB"}]}"#)
+                .unwrap();
+        assert!(matches!(
+            select_key(&jwks, Some("old")),
+            Err(Decode::MissingKey(kid)) if kid == "old"
+        ));
+        assert!(select_key(&jwks, Some("new")).is_ok());
+        // No `kid` on the token: the single key is the only candidate.
+        assert!(select_key(&jwks, None).is_ok());
+    }
+
+    #[test]
+    fn select_key_requires_a_kid_when_the_set_has_several_keys() {
+        let jwks: JWKSet<Empty> =
+            serde_json::from_str(r#"{"keys":[{"kty":"RSA","kid":"a","n":"AAAB","e":"AQAB"},{"kty":"RSA","kid":"b","n":"AAAB","e":"AQAB"}]}"#)
+                .unwrap();
+        assert!(matches!(select_key(&jwks, None), Err(Decode::MissingKid)));
+        assert!(select_key(&jwks, Some("b")).is_ok());
+        assert!(matches!(
+            select_key(&jwks, Some("c")),
+            Err(Decode::MissingKey(kid)) if kid == "c"
+        ));
+    }
+
+    #[test]
+    fn select_key_refuses_duplicate_key_ids() {
+        let jwks: JWKSet<Empty> =
+            serde_json::from_str(r#"{"keys":[{"kty":"RSA","kid":"a","n":"AAAB","e":"AQAB"},{"kty":"RSA","kid":"a","n":"AAAB","e":"AQAB"}]}"#)
+                .unwrap();
+        assert!(matches!(
+            select_key(&jwks, Some("a")),
+            Err(Decode::DuplicateKey(kid)) if kid == "a"
+        ));
+    }
+
+    #[test]
+    fn select_key_refuses_an_empty_set() {
+        let jwks: JWKSet<Empty> = serde_json::from_str(r#"{"keys":[]}"#).unwrap();
+        assert!(matches!(select_key(&jwks, None), Err(Decode::EmptySet)));
+        assert!(matches!(
+            select_key(&jwks, Some("a")),
+            Err(Decode::EmptySet)
+        ));
     }
 }
