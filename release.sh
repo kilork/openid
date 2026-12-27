@@ -33,6 +33,22 @@ if [[ "${RELEASE_TYPE}" != "patch" && "${RELEASE_TYPE}" != "current" ]]; then
     popd
 fi
 handlebars-magic templates .
+# The example and the Cargo.toml snippet are fetched from the examples
+# repository's v${CRATE_RUST_MAJOR_VERSION} branch, pushed just above. A fetch
+# that returns an error page instead of the files leaves a README with a
+# broken example, so stop before the release is committed.
+if ! grep -q 'auth_url' README.md; then
+    echo "Error: README.md has no example; the fetch of openid-examples v${CRATE_RUST_MAJOR_VERSION} failed"
+    exit 1
+fi
+if grep -q '404: Not Found' README.md; then
+    echo "Error: README.md contains a 404 body from openid-examples v${CRATE_RUST_MAJOR_VERSION}"
+    exit 1
+fi
+if ! grep -q "openid = \"${CRATE_RUST_MAJOR_VERSION}\"" README.md; then
+    echo "Error: README.md does not depend on openid ${CRATE_RUST_MAJOR_VERSION}"
+    exit 1
+fi
 git add .
 git commit -m"Release ${VERSION}"
 git tag v${VERSION}
