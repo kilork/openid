@@ -256,6 +256,12 @@ pub enum Decode {
     /// No support for Octet key pair yet.
     #[error("No support for Octet key pair yet")]
     UnsupportedOctetKeyPair,
+    /// A JWK Set must not contain symmetric keys: a published `oct` key is a
+    /// secret everybody can read, so anybody could mint a token the client
+    /// accepts. See [OpenID Connect Discovery 1.0, section
+    /// 3](https://openid.net/specs/openid-connect-discovery-1_0.html#rfc.section3).
+    #[error("JWK Set contains a symmetric (oct) key")]
+    UnsupportedOctetKey,
     /// No JWK set configured to verify token signature.
     #[error("No JWK set configured to verify token signature")]
     MissingJwks,

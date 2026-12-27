@@ -4,7 +4,7 @@ use biscuit::{
     CompactJson, Empty,
     jwa::{self, SignatureAlgorithm},
     jwk::{AlgorithmParameters, JWKSet},
-    jws::{Compact, Secret},
+    jws::Compact,
 };
 use chrono::Duration;
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -346,6 +346,8 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
     /// - [Jose::WrongKeyType] if the specified key alg isn't a signature
     ///   algorithm
     /// - [Decode::UnsupportedOctetKeyPair] if the alg is octet key pair
+    /// - [Decode::UnsupportedOctetKey] if the key set contains a symmetric
+    ///   (`oct`) key, which a JWK Set must never publish
     /// - [Error::Jose] error if decoding fails
     pub fn decode_token<T: CompactJson>(&self, token: &mut IdToken<T>) -> Result<(), Error> {
         // This is an early return if the token is already decoded
@@ -380,15 +382,8 @@ impl<C: CompactJson + Claims, P: Provider + Configurable> Client<P, C> {
 
         let alg = header.registered.algorithm;
         let secret = match key.algorithm {
-            // HMAC
-            AlgorithmParameters::OctetKey(ref parameters) => match alg {
-                SignatureAlgorithm::HS256
-                | SignatureAlgorithm::HS384
-                | SignatureAlgorithm::HS512 => {
-                    Ok::<_, Error>(Secret::Bytes(parameters.value.clone()))
-                }
-                _ => wrong_key!("HS256 | HS384 | HS512", alg),
-            },
+            // A JWK Set is public: a symmetric key in it is no secret at all.
+            AlgorithmParameters::OctetKey(_) => Err::<_, Error>(Decode::UnsupportedOctetKey.into()),
             AlgorithmParameters::RSA(ref params) => match alg {
                 SignatureAlgorithm::RS256
                 | SignatureAlgorithm::RS384
@@ -1056,11 +1051,12 @@ fn carry_over_missing(new_token: &mut Bearer, previous: &Bearer) {
 
 #[cfg(test)]
 mod tests {
+    use biscuit::jwk::JWKSet;
     use url::Url;
 
     use super::{Client, carry_over_missing, introspection_endpoint, userinfo_endpoint};
     use crate::{
-        Bearer, Config, IdToken, StandardClaims,
+        Bearer, Config, Empty, IdToken, StandardClaims,
         configurable::Configurable,
         error::{Decode, Error},
         options::Options,
@@ -1285,6 +1281,32 @@ mod tests {
         fn config(&self) -> &Config {
             unimplemented!("not needed for auth_url tests")
         }
+    }
+
+    /// A JWK Set is public, so a symmetric key published in it is no secret:
+    /// a token signed with it must not verify (#130).
+    #[test]
+    fn decode_token_refuses_a_symmetric_key_in_the_jwks() {
+        let jwks: JWKSet<Empty> = serde_json::from_str(
+            r#"{"keys":[{"kty":"oct","kid":"s","k":"c2VjcmV0","alg":"HS256"}]}"#,
+        )
+        .expect("valid jwks");
+        let client: Client<Test, StandardClaims> = Client::new(
+            Test::new(),
+            String::from("client_id"),
+            None::<String>,
+            None::<String>,
+            reqwest::Client::new(),
+            Some(jwks),
+        );
+        // Header `{"alg":"HS256","kid":"s"}`: the key-type refusal is reached
+        // only once the token alg agrees with the key alg.
+        let mut token: IdToken<StandardClaims> =
+            crate::Jws::new_encoded("eyJhbGciOiJIUzI1NiIsImtpZCI6InMifQ.e30.");
+        assert!(matches!(
+            client.decode_token(&mut token).unwrap_err(),
+            Error::Decode(Decode::UnsupportedOctetKey)
+        ));
     }
 
     #[test]
