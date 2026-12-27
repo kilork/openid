@@ -133,7 +133,7 @@ async fn config_at(
     let resp = client.get(url).send().await?.error_for_status()?;
     let config: Config = crate::http::json(resp).await.map_err(Error::from)?;
     validate_discovered_issuer(issuer, &config.issuer, security)?;
-    validate_endpoint_origins(issuer, credentialed_endpoints(&config), origin)?;
+    validate_discovered_endpoints(issuer, &config, origin)?;
     Ok(config)
 }
 
@@ -276,21 +276,19 @@ pub fn validate_discovered_endpoints(
     config: &Config,
     origin: EndpointOrigin,
 ) -> Result<(), Error> {
-    validate_endpoint_origins(issuer, credentialed_endpoints(config), origin)
-}
-
-/// The endpoints of `config` the client sends credentials to or takes its
-/// trust from.
-fn credentialed_endpoints(config: &Config) -> impl Iterator<Item = &Url> {
-    [
-        Some(&config.authorization_endpoint),
-        Some(&config.token_endpoint),
-        Some(&config.jwks_uri),
-        config.userinfo_endpoint.as_ref(),
-        config.introspection_endpoint.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
+    validate_endpoint_origins(
+        issuer,
+        [
+            Some(&config.authorization_endpoint),
+            Some(&config.token_endpoint),
+            Some(&config.jwks_uri),
+            config.userinfo_endpoint.as_ref(),
+            config.introspection_endpoint.as_ref(),
+        ]
+        .into_iter()
+        .flatten(),
+        origin,
+    )
 }
 
 /// Validates that every url in `endpoints` is on the issuer's origin, as
